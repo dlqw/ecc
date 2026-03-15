@@ -1,0 +1,1037 @@
+// ecc/codegen.ed - x86-64 Assembly Code Generator
+// Part of the Eidos C Compiler (ecc)
+//
+// Generates System V AMD64 ABI compatible x86-64 assembly (AT&T syntax)
+// suitable for assembling with GNU as.
+
+import std/string;
+import std/io;
+import ecc/ast *
+import ecc/semantic *
+
+// ─── Code generation context ─────────────────────────────────────────────────
+
+struct CodeGen {
+    output: [str],          // Assembly output lines
+    label_counter: i32,
+    string_labels: [str],   // labels for string literals
+    string_data: [str],     // string literal content
+    local_offset: i32,      // current stack frame offset (negative = local vars)
+    stack_size: i32,        // total stack frame size
+    current_func: str,
+    break_label: str,
+    continue_label: str,
+    // symbol -> stack offset map for locals
+    local_map: [{str: i32}],
+    // Return label for current function
+    ret_label: str,
+    sem_ctx: SemanticCtx,
+}
+
+fn cg_new(sem_ctx: SemanticCtx) -> CodeGen {
+    return CodeGen {
+        output: [],
+        label_counter: 0,
+        string_labels: [],
+        string_data: [],
+        local_offset: 0,
+        stack_size: 0,
+        current_func: "",
+        break_label: "",
+        continue_label: "",
+        local_map: [{}],
+        ret_label: "",
+        sem_ctx: sem_ctx,
+    }
+}
+
+fn emit(cg: CodeGen, line: str) {
+    cg.output.push(line)
+}
+
+fn emit_label(cg: CodeGen, label: str) {
+    cg.output.push(label + ":")
+}
+
+fn new_label(cg: CodeGen) -> str {
+    cg.label_counter += 1
+    return ".L" + str(cg.label_counter)
+}
+
+fn new_string_label(cg: CodeGen, s: str) -> str {
+    let label = ".LC" + str(cg.string_labels.len())
+    cg.string_labels.push(label)
+    cg.string_data.push(s)
+    return label
+}
+
+fn cg_push_scope(cg: CodeGen) {
+    cg.local_map.push({})
+}
+
+fn cg_pop_scope(cg: CodeGen) {
+    cg.local_map.pop()
+}
+
+fn cg_set_local(cg: CodeGen, name: str, offset: i32) {
+    let top = cg.local_map.get(cg.local_map.len() - 1)
+    top.set(name, offset)
+}
+
+fn cg_get_local(cg: CodeGen, name: str) -> i32 {
+    let i = cg.local_map.len() - 1
+    while i >= 0 {
+        let frame = cg.local_map.get(i)
+        if frame.has(name) {
+            return frame.get(name)
+        }
+        i -= 1
+    }
+    return 0
+}
+
+fn cg_is_local(cg: CodeGen, name: str) -> bool {
+    let i = cg.local_map.len() - 1
+    while i >= 0 {
+        let frame = cg.local_map.get(i)
+        if frame.has(name) {
+            return true
+        }
+        i -= 1
+    }
+    return false
+}
+
+// ─── Register allocation (simple) ────────────────────────────────────────────
+// We use %rax for expression results.
+// Function call arguments: rdi, rsi, rdx, rcx, r8, r9 (first 6 args).
+
+const ARG_REGS = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"]
+const ARG_REGS32 = ["%edi", "%esi", "%edx", "%ecx", "%r8d", "%r9d"]
+
+fn type_suffix(ty: CType) -> str {
+    if ty == null { return "l" }
+    match ty.kind {
+        CTypeKind.TY_CHAR  => return "b"
+        CTypeKind.TY_UCHAR => return "b"
+        CTypeKind.TY_SHORT => return "w"
+        CTypeKind.TY_USHORT => return "w"
+        CTypeKind.TY_INT   => return "l"
+        CTypeKind.TY_UINT  => return "l"
+        CTypeKind.TY_LONG  => return "q"
+        CTypeKind.TY_ULONG => return "q"
+        CTypeKind.TY_PTR   => return "q"
+        CTypeKind.TY_ARRAY => return "q"
+        _ => return "l"
+    }
+}
+
+fn reg_for_type(ty: CType, base_reg: str) -> str {
+    if ty == null { return base_reg }
+    match ty.kind {
+        CTypeKind.TY_CHAR  => {
+            if base_reg == "%rax" { return "%al" }
+            if base_reg == "%rdi" { return "%dil" }
+            if base_reg == "%rsi" { return "%sil" }
+            return base_reg
+        }
+        CTypeKind.TY_SHORT => {
+            if base_reg == "%rax" { return "%ax" }
+            return base_reg
+        }
+        CTypeKind.TY_INT   => {
+            if base_reg == "%rax" { return "%eax" }
+            if base_reg == "%rdi" { return "%edi" }
+            return base_reg
+        }
+        CTypeKind.TY_UINT  => {
+            if base_reg == "%rax" { return "%eax" }
+            return base_reg
+        }
+        _ => return base_reg
+    }
+}
+
+// ─── Stack frame allocation ───────────────────────────────────────────────────
+
+fn alloc_local(cg: CodeGen, ty: CType) -> i32 {
+    let sz = if ty != null { ty.size } else { 8 }
+    if sz == 0 { sz = 8 }
+    // Align to sz (max 8)
+    let align = if sz > 8 { 8 } elif sz < 1 { 1 } else { sz }
+    cg.local_offset -= sz
+    // Round down to alignment
+    let r = cg.local_offset % align
+    if r != 0 { cg.local_offset -= align + r }
+    return cg.local_offset
+}
+
+// Count local variable space needed in a function body
+fn count_locals(stmt: CStmt) -> i32 {
+    if stmt == null { return 0 }
+    let total = 0
+    match stmt.kind {
+        CStmtKind.STMT_DECL => {
+            let sz = if stmt.decl.ty != null { stmt.decl.ty.size } else { 8 }
+            if sz < 1 { sz = 8 }
+            total += sz + 8  // add 8 for alignment slop
+        }
+        CStmtKind.STMT_BLOCK => {
+            for s in stmt.stmts {
+                total += count_locals(s)
+            }
+        }
+        CStmtKind.STMT_IF => {
+            total += count_locals(stmt.then_s)
+            total += count_locals(stmt.else_s)
+        }
+        CStmtKind.STMT_WHILE   => { total += count_locals(stmt.body) }
+        CStmtKind.STMT_DO_WHILE => { total += count_locals(stmt.body) }
+        CStmtKind.STMT_FOR     => {
+            total += count_locals(stmt.init)
+            total += count_locals(stmt.body)
+        }
+        CStmtKind.STMT_SWITCH  => { total += count_locals(stmt.body) }
+        _ => {}
+    }
+    return total
+}
+
+// ─── Lvalue code generation ───────────────────────────────────────────────────
+
+// Generates code to push the *address* of an lvalue into %rax
+fn gen_addr(cg: CodeGen, expr: CExpr) {
+    match expr.kind {
+        CExprKind.EXPR_IDENT => {
+            if cg_is_local(cg, expr.name) {
+                let off = cg_get_local(cg, expr.name)
+                emit(cg, "  leaq " + str(off) + "(%rbp), %rax")
+            } else {
+                emit(cg, "  leaq " + expr.name + "(%rip), %rax")
+            }
+        }
+        CExprKind.EXPR_DEREF => {
+            gen_expr(cg, expr.left)
+        }
+        CExprKind.EXPR_INDEX => {
+            gen_addr(cg, expr.left)
+            emit(cg, "  pushq %rax")
+            gen_expr(cg, expr.right)
+            emit(cg, "  imulq $8, %rax")
+            emit(cg, "  popq %rcx")
+            emit(cg, "  addq %rcx, %rax")
+        }
+        CExprKind.EXPR_MEMBER => {
+            // Simplified: just address the base struct
+            gen_addr(cg, expr.left)
+            // Would add field offset here
+        }
+        CExprKind.EXPR_ARROW => {
+            gen_expr(cg, expr.left)
+            // Would add field offset
+        }
+        _ => {
+            io.eprintln("codegen: cannot take address of " + str(expr.kind))
+        }
+    }
+}
+
+// ─── Expression code generation ──────────────────────────────────────────────
+
+// After gen_expr, the result is in %rax
+fn gen_expr(cg: CodeGen, expr: CExpr) {
+    if expr == null { return }
+
+    match expr.kind {
+        CExprKind.EXPR_INT_LIT => {
+            emit(cg, "  movq $" + str(expr.int_val) + ", %rax")
+        }
+        CExprKind.EXPR_CHAR_LIT => {
+            emit(cg, "  movq $" + str(expr.char_val) + ", %rax")
+        }
+        CExprKind.EXPR_FLOAT_LIT => {
+            // Load via rodata - simplified to 0
+            emit(cg, "  movsd .LC_F" + str(cg.label_counter) + "(%rip), %xmm0")
+            emit(cg, "  movq $0, %rax")  // placeholder
+        }
+        CExprKind.EXPR_STRING_LIT => {
+            let label = new_string_label(cg, expr.str_val)
+            emit(cg, "  leaq " + label + "(%rip), %rax")
+        }
+        CExprKind.EXPR_IDENT => {
+            if cg_is_local(cg, expr.name) {
+                let off = cg_get_local(cg, expr.name)
+                let ty = expr.ty
+                let suf = type_suffix(ty)
+                if suf == "b" {
+                    emit(cg, "  movsbq " + str(off) + "(%rbp), %rax")
+                } elif suf == "w" {
+                    emit(cg, "  movswq " + str(off) + "(%rbp), %rax")
+                } elif suf == "l" {
+                    emit(cg, "  movslq " + str(off) + "(%rbp), %rax")
+                } else {
+                    emit(cg, "  movq " + str(off) + "(%rbp), %rax")
+                }
+            } else {
+                let sym = scope_lookup(cg.sem_ctx.scope, expr.name)
+                if sym != null && sym.is_func {
+                    // Function pointer / name - load address
+                    emit(cg, "  leaq " + expr.name + "(%rip), %rax")
+                } else {
+                    emit(cg, "  movq " + expr.name + "(%rip), %rax")
+                }
+            }
+        }
+        CExprKind.EXPR_ADDR => {
+            gen_addr(cg, expr.left)
+        }
+        CExprKind.EXPR_DEREF => {
+            gen_expr(cg, expr.left)
+            let ty = expr.ty
+            let suf = type_suffix(ty)
+            if suf == "b" {
+                emit(cg, "  movsbq (%rax), %rax")
+            } elif suf == "w" {
+                emit(cg, "  movswq (%rax), %rax")
+            } elif suf == "l" {
+                emit(cg, "  movslq (%rax), %rax")
+            } else {
+                emit(cg, "  movq (%rax), %rax")
+            }
+        }
+        CExprKind.EXPR_UNARY => {
+            gen_expr(cg, expr.left)
+            match expr.op {
+                "-" => { emit(cg, "  negq %rax") }
+                "~" => { emit(cg, "  notq %rax") }
+                "!" => {
+                    emit(cg, "  cmpq $0, %rax")
+                    emit(cg, "  sete %al")
+                    emit(cg, "  movzbq %al, %rax")
+                }
+                "++" => {
+                    // Pre-increment
+                    gen_addr(cg, expr.left)
+                    emit(cg, "  movq (%rax), %rcx")
+                    emit(cg, "  incq %rcx")
+                    emit(cg, "  movq %rcx, (%rax)")
+                    emit(cg, "  movq %rcx, %rax")
+                }
+                "--" => {
+                    gen_addr(cg, expr.left)
+                    emit(cg, "  movq (%rax), %rcx")
+                    emit(cg, "  decq %rcx")
+                    emit(cg, "  movq %rcx, (%rax)")
+                    emit(cg, "  movq %rcx, %rax")
+                }
+                _ => {}
+            }
+        }
+        CExprKind.EXPR_POST_INC => {
+            gen_addr(cg, expr.left)
+            emit(cg, "  movq (%rax), %rcx")
+            emit(cg, "  movq %rcx, %rdx")
+            emit(cg, "  incq %rdx")
+            emit(cg, "  movq %rdx, (%rax)")
+            emit(cg, "  movq %rcx, %rax")   // return old value
+        }
+        CExprKind.EXPR_POST_DEC => {
+            gen_addr(cg, expr.left)
+            emit(cg, "  movq (%rax), %rcx")
+            emit(cg, "  movq %rcx, %rdx")
+            emit(cg, "  decq %rdx")
+            emit(cg, "  movq %rdx, (%rax)")
+            emit(cg, "  movq %rcx, %rax")
+        }
+        CExprKind.EXPR_BINARY => {
+            gen_binary(cg, expr)
+        }
+        CExprKind.EXPR_ASSIGN => {
+            gen_assign(cg, expr)
+        }
+        CExprKind.EXPR_CALL => {
+            gen_call(cg, expr)
+        }
+        CExprKind.EXPR_INDEX => {
+            gen_addr(cg, expr)
+            let ty = expr.ty
+            let suf = type_suffix(ty)
+            if suf == "b" {
+                emit(cg, "  movsbq (%rax), %rax")
+            } elif suf == "w" {
+                emit(cg, "  movswq (%rax), %rax")
+            } elif suf == "l" {
+                emit(cg, "  movslq (%rax), %rax")
+            } else {
+                emit(cg, "  movq (%rax), %rax")
+            }
+        }
+        CExprKind.EXPR_MEMBER => {
+            gen_addr(cg, expr)
+            emit(cg, "  movq (%rax), %rax")
+        }
+        CExprKind.EXPR_ARROW => {
+            gen_expr(cg, expr.left)
+            emit(cg, "  movq (%rax), %rax")
+        }
+        CExprKind.EXPR_TERNARY => {
+            let else_l = new_label(cg)
+            let end_l = new_label(cg)
+            gen_expr(cg, expr.cond)
+            emit(cg, "  cmpq $0, %rax")
+            emit(cg, "  je " + else_l)
+            gen_expr(cg, expr.then_e)
+            emit(cg, "  jmp " + end_l)
+            emit_label(cg, else_l)
+            gen_expr(cg, expr.else_e)
+            emit_label(cg, end_l)
+        }
+        CExprKind.EXPR_CAST => {
+            gen_expr(cg, expr.left)
+            // Simple cast: sign-extend or truncate
+            let from_ty = expr.left.ty
+            let to_ty = expr.cast_ty
+            if to_ty != null {
+                match to_ty.kind {
+                    CTypeKind.TY_CHAR  => { emit(cg, "  movsbq %al, %rax") }
+                    CTypeKind.TY_SHORT => { emit(cg, "  movswq %ax, %rax") }
+                    CTypeKind.TY_INT   => { emit(cg, "  movslq %eax, %rax") }
+                    _ => {}
+                }
+            }
+        }
+        _ => {
+            emit(cg, "  movq $0, %rax  # unhandled expr kind")
+        }
+    }
+}
+
+fn gen_binary(cg: CodeGen, expr: CExpr) {
+    let op = expr.op
+
+    // Short-circuit operators
+    if op == "&&" {
+        let false_l = new_label(cg)
+        let end_l = new_label(cg)
+        gen_expr(cg, expr.left)
+        emit(cg, "  cmpq $0, %rax")
+        emit(cg, "  je " + false_l)
+        gen_expr(cg, expr.right)
+        emit(cg, "  cmpq $0, %rax")
+        emit(cg, "  je " + false_l)
+        emit(cg, "  movq $1, %rax")
+        emit(cg, "  jmp " + end_l)
+        emit_label(cg, false_l)
+        emit(cg, "  movq $0, %rax")
+        emit_label(cg, end_l)
+        return
+    }
+    if op == "||" {
+        let true_l = new_label(cg)
+        let end_l = new_label(cg)
+        gen_expr(cg, expr.left)
+        emit(cg, "  cmpq $0, %rax")
+        emit(cg, "  jne " + true_l)
+        gen_expr(cg, expr.right)
+        emit(cg, "  cmpq $0, %rax")
+        emit(cg, "  jne " + true_l)
+        emit(cg, "  movq $0, %rax")
+        emit(cg, "  jmp " + end_l)
+        emit_label(cg, true_l)
+        emit(cg, "  movq $1, %rax")
+        emit_label(cg, end_l)
+        return
+    }
+    if op == "," {
+        gen_expr(cg, expr.left)
+        gen_expr(cg, expr.right)
+        return
+    }
+
+    // Evaluate both operands, save left on stack
+    gen_expr(cg, expr.right)
+    emit(cg, "  pushq %rax")
+    gen_expr(cg, expr.left)
+    emit(cg, "  popq %rcx")
+
+    // left in %rax, right in %rcx
+    match op {
+        "+"  => { emit(cg, "  addq %rcx, %rax") }
+        "-"  => { emit(cg, "  subq %rcx, %rax") }
+        "*"  => { emit(cg, "  imulq %rcx, %rax") }
+        "/"  => {
+            emit(cg, "  cqto")
+            emit(cg, "  idivq %rcx")
+        }
+        "%"  => {
+            emit(cg, "  cqto")
+            emit(cg, "  idivq %rcx")
+            emit(cg, "  movq %rdx, %rax")
+        }
+        "&"  => { emit(cg, "  andq %rcx, %rax") }
+        "|"  => { emit(cg, "  orq %rcx, %rax") }
+        "^"  => { emit(cg, "  xorq %rcx, %rax") }
+        "<<" => {
+            emit(cg, "  movq %rcx, %rcx")
+            emit(cg, "  shlq %cl, %rax")
+        }
+        ">>" => {
+            emit(cg, "  movq %rcx, %rcx")
+            emit(cg, "  sarq %cl, %rax")
+        }
+        "==" => {
+            emit(cg, "  cmpq %rcx, %rax")
+            emit(cg, "  sete %al")
+            emit(cg, "  movzbq %al, %rax")
+        }
+        "!=" => {
+            emit(cg, "  cmpq %rcx, %rax")
+            emit(cg, "  setne %al")
+            emit(cg, "  movzbq %al, %rax")
+        }
+        "<"  => {
+            emit(cg, "  cmpq %rcx, %rax")
+            emit(cg, "  setl %al")
+            emit(cg, "  movzbq %al, %rax")
+        }
+        ">"  => {
+            emit(cg, "  cmpq %rcx, %rax")
+            emit(cg, "  setg %al")
+            emit(cg, "  movzbq %al, %rax")
+        }
+        "<=" => {
+            emit(cg, "  cmpq %rcx, %rax")
+            emit(cg, "  setle %al")
+            emit(cg, "  movzbq %al, %rax")
+        }
+        ">=" => {
+            emit(cg, "  cmpq %rcx, %rax")
+            emit(cg, "  setge %al")
+            emit(cg, "  movzbq %al, %rax")
+        }
+        _    => {
+            emit(cg, "  # unknown binary op " + op)
+        }
+    }
+}
+
+fn gen_assign(cg: CodeGen, expr: CExpr) {
+    let op = expr.op
+
+    // Evaluate RHS
+    gen_expr(cg, expr.right)
+    emit(cg, "  pushq %rax")
+
+    // Get address of LHS
+    gen_addr(cg, expr.left)
+    emit(cg, "  popq %rcx")  // rcx = rhs value
+
+    if op == "=" {
+        // Simple assignment
+        let ty = expr.left.ty
+        let suf = type_suffix(ty)
+        if suf == "b" {
+            emit(cg, "  movb %cl, (%rax)")
+        } elif suf == "w" {
+            emit(cg, "  movw %cx, (%rax)")
+        } elif suf == "l" {
+            emit(cg, "  movl %ecx, (%rax)")
+        } else {
+            emit(cg, "  movq %rcx, (%rax)")
+        }
+        emit(cg, "  movq %rcx, %rax")
+    } else {
+        // Compound assignment: load current value first
+        emit(cg, "  pushq %rax")  // save address
+        emit(cg, "  movq (%rax), %rax")   // load current value
+        let stripped_op = string.substr(op, 0, string.len(op) - 1)
+        match stripped_op {
+            "+"  => { emit(cg, "  addq %rcx, %rax") }
+            "-"  => { emit(cg, "  subq %rcx, %rax") }
+            "*"  => { emit(cg, "  imulq %rcx, %rax") }
+            "/"  => { emit(cg, "  cqto"); emit(cg, "  idivq %rcx") }
+            "%"  => { emit(cg, "  cqto"); emit(cg, "  idivq %rcx"); emit(cg, "  movq %rdx, %rax") }
+            "&"  => { emit(cg, "  andq %rcx, %rax") }
+            "|"  => { emit(cg, "  orq %rcx, %rax") }
+            "^"  => { emit(cg, "  xorq %rcx, %rax") }
+            "<<" => { emit(cg, "  shlq %cl, %rax") }
+            ">>" => { emit(cg, "  sarq %cl, %rax") }
+            _    => {}
+        }
+        emit(cg, "  popq %rcx")   // rcx = address
+        emit(cg, "  movq %rax, (%rcx)")
+    }
+}
+
+fn gen_call(cg: CodeGen, expr: CExpr) {
+    // Evaluate arguments onto stack in reverse order, then move to registers
+    let num_args = expr.args.len()
+    let reg_args = if num_args < 6 { num_args } else { 6 }
+    let stack_args = if num_args > 6 { num_args - 6 } else { 0 }
+
+    // Push extra args in reverse order (right to left)
+    if stack_args > 0 {
+        let i = num_args - 1
+        while i >= 6 {
+            gen_expr(cg, expr.args.get(i))
+            emit(cg, "  pushq %rax")
+            i -= 1
+        }
+    }
+
+    // Evaluate first 6 args and save them temporarily
+    let saved_regs = []
+    let i = 0
+    while i < reg_args {
+        gen_expr(cg, expr.args.get(i))
+        emit(cg, "  pushq %rax")
+        i += 1
+    }
+
+    // Load from stack into argument registers (in reverse)
+    i = reg_args - 1
+    while i >= 0 {
+        emit(cg, "  popq " + ARG_REGS.get(i))
+        i -= 1
+    }
+
+    // Zero %al for variadic functions (xmm count)
+    emit(cg, "  xorl %eax, %eax")
+
+    // Call the function
+    match expr.callee.kind {
+        CExprKind.EXPR_IDENT => {
+            emit(cg, "  call " + expr.callee.name)
+        }
+        _ => {
+            gen_expr(cg, expr.callee)
+            emit(cg, "  call *%rax")
+        }
+    }
+
+    // Clean up stack args
+    if stack_args > 0 {
+        emit(cg, "  addq $" + str(stack_args * 8) + ", %rsp")
+    }
+}
+
+// ─── Statement code generation ────────────────────────────────────────────────
+
+fn gen_stmt(cg: CodeGen, stmt: CStmt) {
+    if stmt == null { return }
+
+    match stmt.kind {
+        CStmtKind.STMT_EXPR => {
+            if stmt.expr != null {
+                gen_expr(cg, stmt.expr)
+            }
+        }
+        CStmtKind.STMT_RETURN => {
+            if stmt.expr != null {
+                gen_expr(cg, stmt.expr)
+            } else {
+                emit(cg, "  xorl %eax, %eax")
+            }
+            emit(cg, "  jmp " + cg.ret_label)
+        }
+        CStmtKind.STMT_IF => {
+            let else_l = new_label(cg)
+            let end_l = new_label(cg)
+            gen_expr(cg, stmt.cond)
+            emit(cg, "  cmpq $0, %rax")
+            if stmt.else_s != null {
+                emit(cg, "  je " + else_l)
+                gen_stmt(cg, stmt.then_s)
+                emit(cg, "  jmp " + end_l)
+                emit_label(cg, else_l)
+                gen_stmt(cg, stmt.else_s)
+            } else {
+                emit(cg, "  je " + end_l)
+                gen_stmt(cg, stmt.then_s)
+            }
+            emit_label(cg, end_l)
+        }
+        CStmtKind.STMT_WHILE => {
+            let start_l = new_label(cg)
+            let end_l = new_label(cg)
+            let old_break = cg.break_label
+            let old_cont = cg.continue_label
+            cg.break_label = end_l
+            cg.continue_label = start_l
+            emit_label(cg, start_l)
+            gen_expr(cg, stmt.cond)
+            emit(cg, "  cmpq $0, %rax")
+            emit(cg, "  je " + end_l)
+            gen_stmt(cg, stmt.body)
+            emit(cg, "  jmp " + start_l)
+            emit_label(cg, end_l)
+            cg.break_label = old_break
+            cg.continue_label = old_cont
+        }
+        CStmtKind.STMT_DO_WHILE => {
+            let start_l = new_label(cg)
+            let end_l = new_label(cg)
+            let old_break = cg.break_label
+            let old_cont = cg.continue_label
+            cg.break_label = end_l
+            cg.continue_label = start_l
+            emit_label(cg, start_l)
+            gen_stmt(cg, stmt.body)
+            gen_expr(cg, stmt.cond)
+            emit(cg, "  cmpq $0, %rax")
+            emit(cg, "  jne " + start_l)
+            emit_label(cg, end_l)
+            cg.break_label = old_break
+            cg.continue_label = old_cont
+        }
+        CStmtKind.STMT_FOR => {
+            let start_l = new_label(cg)
+            let end_l = new_label(cg)
+            let cont_l = new_label(cg)
+            let old_break = cg.break_label
+            let old_cont = cg.continue_label
+            cg.break_label = end_l
+            cg.continue_label = cont_l
+            cg_push_scope(cg)
+            if stmt.init != null { gen_stmt(cg, stmt.init) }
+            emit_label(cg, start_l)
+            if stmt.cond != null {
+                gen_expr(cg, stmt.cond)
+                emit(cg, "  cmpq $0, %rax")
+                emit(cg, "  je " + end_l)
+            }
+            gen_stmt(cg, stmt.body)
+            emit_label(cg, cont_l)
+            if stmt.inc != null { gen_expr(cg, stmt.inc) }
+            emit(cg, "  jmp " + start_l)
+            emit_label(cg, end_l)
+            cg_pop_scope(cg)
+            cg.break_label = old_break
+            cg.continue_label = old_cont
+        }
+        CStmtKind.STMT_BREAK => {
+            if cg.break_label != "" {
+                emit(cg, "  jmp " + cg.break_label)
+            }
+        }
+        CStmtKind.STMT_CONTINUE => {
+            if cg.continue_label != "" {
+                emit(cg, "  jmp " + cg.continue_label)
+            }
+        }
+        CStmtKind.STMT_BLOCK => {
+            cg_push_scope(cg)
+            for s in stmt.stmts {
+                gen_stmt(cg, s)
+            }
+            cg_pop_scope(cg)
+        }
+        CStmtKind.STMT_DECL => {
+            let vd = stmt.decl
+            let off = alloc_local(cg, vd.ty)
+            cg_set_local(cg, vd.name, off)
+            if vd.init != null {
+                gen_expr(cg, vd.init)
+                let ty = vd.ty
+                let suf = type_suffix(ty)
+                if suf == "b" {
+                    emit(cg, "  movb %al, " + str(off) + "(%rbp)")
+                } elif suf == "w" {
+                    emit(cg, "  movw %ax, " + str(off) + "(%rbp)")
+                } elif suf == "l" {
+                    emit(cg, "  movl %eax, " + str(off) + "(%rbp)")
+                } else {
+                    emit(cg, "  movq %rax, " + str(off) + "(%rbp)")
+                }
+            }
+        }
+        CStmtKind.STMT_LABEL => {
+            emit_label(cg, stmt.label)
+            gen_stmt(cg, stmt.body)
+        }
+        CStmtKind.STMT_GOTO => {
+            emit(cg, "  jmp " + stmt.label)
+        }
+        CStmtKind.STMT_SWITCH => {
+            gen_switch(cg, stmt)
+        }
+        CStmtKind.STMT_CASE => {
+            // Cases are handled inside gen_switch
+        }
+        CStmtKind.STMT_DEFAULT => {
+            // Default is handled inside gen_switch
+        }
+        _ => {}
+    }
+}
+
+fn gen_switch(cg: CodeGen, stmt: CStmt) {
+    let end_l = new_label(cg)
+    let old_break = cg.break_label
+    cg.break_label = end_l
+
+    gen_expr(cg, stmt.switch_expr)
+    emit(cg, "  pushq %rax")  // save switch value
+
+    // Collect case labels
+    let case_labels = []
+    let body = stmt.body
+    let default_label = ""
+
+    if body != null {
+        for s in body.stmts {
+            if s.kind == CStmtKind.STMT_CASE {
+                let lbl = new_label(cg)
+                case_labels.push({"stmt": s, "label": lbl})
+            } elif s.kind == CStmtKind.STMT_DEFAULT {
+                default_label = new_label(cg)
+            }
+        }
+    }
+
+    // Jump table
+    for entry in case_labels {
+        let cs = entry.get("stmt")
+        let lbl = entry.get("label")
+        emit(cg, "  movq (%rsp), %rcx")
+        gen_expr(cg, cs.case_val)
+        emit(cg, "  cmpq %rcx, %rax")
+        emit(cg, "  je " + lbl)
+    }
+
+    if default_label != "" {
+        emit(cg, "  jmp " + default_label)
+    } else {
+        emit(cg, "  jmp " + end_l)
+    }
+
+    // Generate body with labels
+    let case_idx = 0
+    let def_emitted = false
+    if body != null {
+        for s in body.stmts {
+            if s.kind == CStmtKind.STMT_CASE {
+                let entry = case_labels.get(case_idx)
+                emit_label(cg, entry.get("label"))
+                case_idx += 1
+            } elif s.kind == CStmtKind.STMT_DEFAULT {
+                if !def_emitted {
+                    emit_label(cg, default_label)
+                    def_emitted = true
+                }
+            } else {
+                gen_stmt(cg, s)
+            }
+        }
+    }
+
+    emit(cg, "  addq $8, %rsp")  // pop switch value
+    emit_label(cg, end_l)
+    cg.break_label = old_break
+}
+
+// ─── Function code generation ─────────────────────────────────────────────────
+
+fn gen_func(cg: CodeGen, fd: CFuncDecl) {
+    if fd.body == null { return }
+
+    cg.current_func = fd.name
+    cg.local_offset = 0
+    cg.local_map = [{}]
+
+    // Estimate stack frame size
+    let frame_size = count_locals(fd.body) + (fd.params.len() * 8) + 64
+    // Round up to 16-byte alignment
+    frame_size = (frame_size + 15) & ~15
+    cg.stack_size = frame_size
+
+    // Function prologue
+    if fd.is_static {
+        emit(cg, "  .local " + fd.name)
+    } else {
+        emit(cg, "  .globl " + fd.name)
+    }
+    emit(cg, "  .type " + fd.name + ", @function")
+    emit_label(cg, fd.name)
+    emit(cg, "  pushq %rbp")
+    emit(cg, "  movq %rsp, %rbp")
+    emit(cg, "  subq $" + str(frame_size) + ", %rsp")
+
+    // Bind parameters: move from argument registers to stack
+    let i = 0
+    for param in fd.params {
+        let off = alloc_local(cg, param.ty)
+        cg_set_local(cg, param.name, off)
+        let ty = param.ty
+        let suf = type_suffix(ty)
+        if i < 6 {
+            let reg = ARG_REGS.get(i)
+            if suf == "b" {
+                emit(cg, "  movb " + reg_for_type(ty, reg) + ", " + str(off) + "(%rbp)")
+            } elif suf == "l" {
+                emit(cg, "  movl " + ARG_REGS32.get(i) + ", " + str(off) + "(%rbp)")
+            } else {
+                emit(cg, "  movq " + reg + ", " + str(off) + "(%rbp)")
+            }
+        } else {
+            // Extra args are on stack above rbp
+            let stack_off = 16 + (i - 6) * 8
+            emit(cg, "  movq " + str(stack_off) + "(%rbp), %rax")
+            emit(cg, "  movq %rax, " + str(off) + "(%rbp)")
+        }
+        i += 1
+    }
+
+    // Generate function return label
+    let ret_lbl = new_label(cg)
+    cg.ret_label = ret_lbl
+
+    // Generate body
+    gen_stmt(cg, fd.body)
+
+    // Function epilogue
+    emit_label(cg, ret_lbl)
+    emit(cg, "  movq %rbp, %rsp")
+    emit(cg, "  popq %rbp")
+    emit(cg, "  ret")
+    emit(cg, "  .size " + fd.name + ", .-" + fd.name)
+    emit(cg, "")
+}
+
+// ─── Global variable generation ───────────────────────────────────────────────
+
+fn gen_gvar(cg: CodeGen, vd: CVarDecl) {
+    if vd.is_extern { return }
+
+    if vd.init != null {
+        emit(cg, "  .data")
+        emit(cg, "  .globl " + vd.name)
+        emit(cg, "  .type " + vd.name + ", @object")
+        let sz = if vd.ty != null { vd.ty.size } else { 8 }
+        if sz < 1 { sz = 8 }
+        emit(cg, "  .size " + vd.name + ", " + str(sz))
+        emit_label(cg, vd.name)
+        // Generate initializer
+        gen_static_init(cg, vd.ty, vd.init)
+    } else {
+        emit(cg, "  .bss")
+        emit(cg, "  .globl " + vd.name)
+        emit(cg, "  .type " + vd.name + ", @object")
+        let sz = if vd.ty != null { vd.ty.size } else { 8 }
+        if sz < 1 { sz = 8 }
+        emit(cg, "  .size " + vd.name + ", " + str(sz))
+        emit_label(cg, vd.name)
+        emit(cg, "  .zero " + str(sz))
+    }
+    emit(cg, "")
+}
+
+fn gen_static_init(cg: CodeGen, ty: CType, expr: CExpr) {
+    if expr == null {
+        let sz = if ty != null { ty.size } else { 8 }
+        if sz < 1 { sz = 8 }
+        emit(cg, "  .zero " + str(sz))
+        return
+    }
+    match expr.kind {
+        CExprKind.EXPR_INT_LIT => {
+            let sz = if ty != null { ty.size } else { 8 }
+            if sz == 1 {
+                emit(cg, "  .byte " + str(expr.int_val))
+            } elif sz == 2 {
+                emit(cg, "  .short " + str(expr.int_val))
+            } elif sz == 4 {
+                emit(cg, "  .long " + str(expr.int_val))
+            } else {
+                emit(cg, "  .quad " + str(expr.int_val))
+            }
+        }
+        CExprKind.EXPR_STRING_LIT => {
+            let label = new_string_label(cg, expr.str_val)
+            emit(cg, "  .quad " + label)
+        }
+        _ => {
+            emit(cg, "  .quad 0  # complex initializer")
+        }
+    }
+}
+
+// ─── String literal data section ─────────────────────────────────────────────
+
+fn gen_strings(cg: CodeGen) {
+    if cg.string_labels.len() == 0 { return }
+    emit(cg, "  .section .rodata")
+    let i = 0
+    while i < cg.string_labels.len() {
+        emit_label(cg, cg.string_labels.get(i))
+        let s = cg.string_data.get(i)
+        // Emit as ASCII bytes
+        emit(cg, "  .string " + escape_string_for_asm(s))
+        i += 1
+    }
+    emit(cg, "")
+}
+
+fn escape_string_for_asm(s: str) -> str {
+    let result = "\""
+    let i = 0
+    while i < string.len(s) {
+        let ch = string.substr(s, i, i + 1)
+        if ch == "\"" {
+            result = result + "\\\""
+        } elif ch == "\\" {
+            result = result + "\\\\"
+        } elif ch == "\n" {
+            result = result + "\\n"
+        } elif ch == "\t" {
+            result = result + "\\t"
+        } elif ch == "\r" {
+            result = result + "\\r"
+        } elif ch == "\0" {
+            result = result + "\\0"
+        } else {
+            result = result + ch
+        }
+        i += 1
+    }
+    result = result + "\""
+    return result
+}
+
+// ─── Full program code generation ────────────────────────────────────────────
+
+fn generate(prog: CProgram, sem_ctx: SemanticCtx) -> str {
+    let cg = cg_new(sem_ctx)
+
+    // Assembly file header
+    emit(cg, "  .file \"" + prog.source_file + "\"")
+    emit(cg, "")
+
+    // Generate all functions and global variables
+    for decl in prog.decls {
+        match decl.kind {
+            CTopDeclKind.TOPDECL_FUNC => {
+                emit(cg, "  .text")
+                gen_func(cg, decl.func)
+            }
+            CTopDeclKind.TOPDECL_GVAR => {
+                gen_gvar(cg, decl.gvar)
+            }
+            _ => {}
+        }
+    }
+
+    // String literals
+    gen_strings(cg)
+
+    // Non-executable stack marker
+    emit(cg, "")
+    emit(cg, "  .section .note.GNU-stack,\"\",@progbits")
+
+    // Join all lines
+    let lines = []
+    for line in cg.output {
+        lines.push(line)
+    }
+    return lines.join("\n") + "\n"
+}

@@ -1,0 +1,696 @@
+// ecc/ast.ed - C Language AST node definitions
+// Part of the Eidos C Compiler (ecc)
+
+// ─── Token types ─────────────────────────────────────────────────────────────
+
+enum CTokenKind {
+    // Literals
+    TK_INT_LIT,
+    TK_FLOAT_LIT,
+    TK_CHAR_LIT,
+    TK_STRING_LIT,
+
+    // Identifiers
+    TK_IDENT,
+
+    // Keywords
+    TK_AUTO,
+    TK_BREAK,
+    TK_CASE,
+    TK_CHAR,
+    TK_CONST,
+    TK_CONTINUE,
+    TK_DEFAULT,
+    TK_DO,
+    TK_DOUBLE,
+    TK_ELSE,
+    TK_ENUM,
+    TK_EXTERN,
+    TK_FLOAT,
+    TK_FOR,
+    TK_GOTO,
+    TK_IF,
+    TK_INT,
+    TK_LONG,
+    TK_REGISTER,
+    TK_RETURN,
+    TK_SHORT,
+    TK_SIGNED,
+    TK_SIZEOF,
+    TK_STATIC,
+    TK_STRUCT,
+    TK_SWITCH,
+    TK_TYPEDEF,
+    TK_UNION,
+    TK_UNSIGNED,
+    TK_VOID,
+    TK_VOLATILE,
+    TK_WHILE,
+
+    // Operators
+    TK_PLUS,       // +
+    TK_MINUS,      // -
+    TK_STAR,       // *
+    TK_SLASH,      // /
+    TK_PERCENT,    // %
+    TK_AMP,        // &
+    TK_PIPE,       // |
+    TK_CARET,      // ^
+    TK_TILDE,      // ~
+    TK_BANG,       // !
+    TK_LT,         // <
+    TK_GT,         // >
+    TK_LSHIFT,     // <<
+    TK_RSHIFT,     // >>
+    TK_EQ,         // ==
+    TK_NEQ,        // !=
+    TK_LE,         // <=
+    TK_GE,         // >=
+    TK_AND,        // &&
+    TK_OR,         // ||
+    TK_ASSIGN,     // =
+    TK_PLUS_EQ,    // +=
+    TK_MINUS_EQ,   // -=
+    TK_STAR_EQ,    // *=
+    TK_SLASH_EQ,   // /=
+    TK_PERCENT_EQ, // %=
+    TK_AMP_EQ,     // &=
+    TK_PIPE_EQ,    // |=
+    TK_CARET_EQ,   // ^=
+    TK_LSHIFT_EQ,  // <<=
+    TK_RSHIFT_EQ,  // >>=
+    TK_INC,        // ++
+    TK_DEC,        // --
+    TK_ARROW,      // ->
+    TK_DOT,        // .
+    TK_QUESTION,   // ?
+    TK_COLON,      // :
+
+    // Punctuation
+    TK_LPAREN,     // (
+    TK_RPAREN,     // )
+    TK_LBRACE,     // {
+    TK_RBRACE,     // }
+    TK_LBRACKET,   // [
+    TK_RBRACKET,   // ]
+    TK_SEMICOLON,  // ;
+    TK_COMMA,      // ,
+    TK_ELLIPSIS,   // ...
+    TK_HASH,       // #
+
+    TK_EOF,
+}
+
+// ─── Token ────────────────────────────────────────────────────────────────────
+
+struct CToken {
+    kind: CTokenKind,
+    text: str,
+    int_val: i32,
+    float_val: f64,
+    line: i32,
+    col: i32,
+}
+
+fn make_token(kind: CTokenKind, text: str, line: i32, col: i32) -> CToken {
+    let tok = CToken {
+        kind: kind,
+        text: text,
+        int_val: 0,
+        float_val: 0.0,
+        line: line,
+        col: col,
+    }
+    return tok
+}
+
+// ─── C Types ──────────────────────────────────────────────────────────────────
+
+enum CTypeKind {
+    TY_VOID,
+    TY_CHAR,
+    TY_SHORT,
+    TY_INT,
+    TY_LONG,
+    TY_UCHAR,
+    TY_USHORT,
+    TY_UINT,
+    TY_ULONG,
+    TY_FLOAT,
+    TY_DOUBLE,
+    TY_PTR,
+    TY_ARRAY,
+    TY_STRUCT,
+    TY_ENUM,
+    TY_FUNC,
+}
+
+struct CType {
+    kind: CTypeKind,
+    // For pointers: base type
+    base: CType,
+    // For arrays: element type and size
+    arr_elem: CType,
+    arr_size: i32,
+    // For structs/enums: name
+    tag: str,
+    // For functions: return type and params
+    ret_type: CType,
+    params: [CType],
+    is_variadic: bool,
+    // Size in bytes
+    size: i32,
+    // Alignment
+    align: i32,
+}
+
+// Primitive type singletons
+fn make_void_type() -> CType {
+    return CType {
+        kind: CTypeKind.TY_VOID, base: null, arr_elem: null,
+        arr_size: 0, tag: "", ret_type: null, params: [],
+        is_variadic: false, size: 0, align: 1,
+    }
+}
+
+fn make_int_type() -> CType {
+    return CType {
+        kind: CTypeKind.TY_INT, base: null, arr_elem: null,
+        arr_size: 0, tag: "", ret_type: null, params: [],
+        is_variadic: false, size: 4, align: 4,
+    }
+}
+
+fn make_long_type() -> CType {
+    return CType {
+        kind: CTypeKind.TY_LONG, base: null, arr_elem: null,
+        arr_size: 0, tag: "", ret_type: null, params: [],
+        is_variadic: false, size: 8, align: 8,
+    }
+}
+
+fn make_char_type() -> CType {
+    return CType {
+        kind: CTypeKind.TY_CHAR, base: null, arr_elem: null,
+        arr_size: 0, tag: "", ret_type: null, params: [],
+        is_variadic: false, size: 1, align: 1,
+    }
+}
+
+fn make_ptr_type(base: CType) -> CType {
+    return CType {
+        kind: CTypeKind.TY_PTR, base: base, arr_elem: null,
+        arr_size: 0, tag: "", ret_type: null, params: [],
+        is_variadic: false, size: 8, align: 8,
+    }
+}
+
+fn make_array_type(elem: CType, size: i32) -> CType {
+    return CType {
+        kind: CTypeKind.TY_ARRAY, base: null, arr_elem: elem,
+        arr_size: size, tag: "", ret_type: null, params: [],
+        is_variadic: false, size: elem.size * size, align: elem.align,
+    }
+}
+
+fn make_func_type(ret: CType, params: [CType], variadic: bool) -> CType {
+    return CType {
+        kind: CTypeKind.TY_FUNC, base: null, arr_elem: null,
+        arr_size: 0, tag: "", ret_type: ret, params: params,
+        is_variadic: variadic, size: 0, align: 1,
+    }
+}
+
+fn type_to_string(ty: CType) -> str {
+    if ty == null {
+        return "<null>"
+    }
+    match ty.kind {
+        CTypeKind.TY_VOID   => return "void"
+        CTypeKind.TY_CHAR   => return "char"
+        CTypeKind.TY_SHORT  => return "short"
+        CTypeKind.TY_INT    => return "int"
+        CTypeKind.TY_LONG   => return "long"
+        CTypeKind.TY_UCHAR  => return "unsigned char"
+        CTypeKind.TY_USHORT => return "unsigned short"
+        CTypeKind.TY_UINT   => return "unsigned int"
+        CTypeKind.TY_ULONG  => return "unsigned long"
+        CTypeKind.TY_FLOAT  => return "float"
+        CTypeKind.TY_DOUBLE => return "double"
+        CTypeKind.TY_PTR    => return type_to_string(ty.base) + "*"
+        CTypeKind.TY_ARRAY  => return type_to_string(ty.arr_elem) + "[" + str(ty.arr_size) + "]"
+        CTypeKind.TY_STRUCT => return "struct " + ty.tag
+        CTypeKind.TY_ENUM   => return "enum " + ty.tag
+        CTypeKind.TY_FUNC   => return type_to_string(ty.ret_type) + "(*)()"
+        _ => return "?"
+    }
+}
+
+fn is_integer_type(ty: CType) -> bool {
+    if ty == null { return false }
+    match ty.kind {
+        CTypeKind.TY_CHAR   => return true
+        CTypeKind.TY_SHORT  => return true
+        CTypeKind.TY_INT    => return true
+        CTypeKind.TY_LONG   => return true
+        CTypeKind.TY_UCHAR  => return true
+        CTypeKind.TY_USHORT => return true
+        CTypeKind.TY_UINT   => return true
+        CTypeKind.TY_ULONG  => return true
+        _ => return false
+    }
+}
+
+fn is_pointer_type(ty: CType) -> bool {
+    if ty == null { return false }
+    match ty.kind {
+        CTypeKind.TY_PTR   => return true
+        CTypeKind.TY_ARRAY => return true
+        _ => return false
+    }
+}
+
+// ─── AST Node types ───────────────────────────────────────────────────────────
+
+// Expressions
+enum CExprKind {
+    EXPR_INT_LIT,
+    EXPR_FLOAT_LIT,
+    EXPR_CHAR_LIT,
+    EXPR_STRING_LIT,
+    EXPR_IDENT,
+    EXPR_UNARY,
+    EXPR_BINARY,
+    EXPR_TERNARY,
+    EXPR_ASSIGN,
+    EXPR_CALL,
+    EXPR_INDEX,
+    EXPR_MEMBER,
+    EXPR_ARROW,
+    EXPR_CAST,
+    EXPR_SIZEOF_EXPR,
+    EXPR_SIZEOF_TYPE,
+    EXPR_COMPOUND,   // compound literal
+    EXPR_POST_INC,
+    EXPR_POST_DEC,
+    EXPR_PRE_INC,
+    EXPR_PRE_DEC,
+    EXPR_ADDR,       // &x
+    EXPR_DEREF,      // *x
+}
+
+struct CExpr {
+    kind: CExprKind,
+    ty: CType,         // resolved type (filled in by semantic pass)
+    line: i32,
+
+    // INT_LIT
+    int_val: i32,
+    // FLOAT_LIT
+    float_val: f64,
+    // CHAR_LIT
+    char_val: i32,
+    // STRING_LIT
+    str_val: str,
+    // IDENT
+    name: str,
+
+    // Unary/binary
+    op: str,
+    left: CExpr,
+    right: CExpr,
+    // Ternary
+    cond: CExpr,
+    then_e: CExpr,
+    else_e: CExpr,
+    // Call
+    callee: CExpr,
+    args: [CExpr],
+    // Cast / sizeof_type
+    cast_ty: CType,
+    // Member access
+    member: str,
+
+    // lvalue flag
+    is_lvalue: bool,
+}
+
+fn make_int_lit(val: i32, line: i32) -> CExpr {
+    return CExpr {
+        kind: CExprKind.EXPR_INT_LIT, ty: null, line: line,
+        int_val: val, float_val: 0.0, char_val: 0, str_val: "",
+        name: "", op: "", left: null, right: null,
+        cond: null, then_e: null, else_e: null,
+        callee: null, args: [], cast_ty: null, member: "",
+        is_lvalue: false,
+    }
+}
+
+fn make_float_lit(val: f64, line: i32) -> CExpr {
+    return CExpr {
+        kind: CExprKind.EXPR_FLOAT_LIT, ty: null, line: line,
+        int_val: 0, float_val: val, char_val: 0, str_val: "",
+        name: "", op: "", left: null, right: null,
+        cond: null, then_e: null, else_e: null,
+        callee: null, args: [], cast_ty: null, member: "",
+        is_lvalue: false,
+    }
+}
+
+fn make_string_lit(val: str, line: i32) -> CExpr {
+    return CExpr {
+        kind: CExprKind.EXPR_STRING_LIT, ty: null, line: line,
+        int_val: 0, float_val: 0.0, char_val: 0, str_val: val,
+        name: "", op: "", left: null, right: null,
+        cond: null, then_e: null, else_e: null,
+        callee: null, args: [], cast_ty: null, member: "",
+        is_lvalue: false,
+    }
+}
+
+fn make_ident_expr(name: str, line: i32) -> CExpr {
+    return CExpr {
+        kind: CExprKind.EXPR_IDENT, ty: null, line: line,
+        int_val: 0, float_val: 0.0, char_val: 0, str_val: "",
+        name: name, op: "", left: null, right: null,
+        cond: null, then_e: null, else_e: null,
+        callee: null, args: [], cast_ty: null, member: "",
+        is_lvalue: true,
+    }
+}
+
+fn make_binary(op: str, left: CExpr, right: CExpr, line: i32) -> CExpr {
+    return CExpr {
+        kind: CExprKind.EXPR_BINARY, ty: null, line: line,
+        int_val: 0, float_val: 0.0, char_val: 0, str_val: "",
+        name: "", op: op, left: left, right: right,
+        cond: null, then_e: null, else_e: null,
+        callee: null, args: [], cast_ty: null, member: "",
+        is_lvalue: false,
+    }
+}
+
+fn make_unary(op: str, operand: CExpr, line: i32) -> CExpr {
+    let kind = CExprKind.EXPR_UNARY
+    if op == "&" { kind = CExprKind.EXPR_ADDR }
+    elif op == "*" { kind = CExprKind.EXPR_DEREF }
+    elif op == "++" { kind = CExprKind.EXPR_PRE_INC }
+    elif op == "--" { kind = CExprKind.EXPR_PRE_DEC }
+    return CExpr {
+        kind: kind, ty: null, line: line,
+        int_val: 0, float_val: 0.0, char_val: 0, str_val: "",
+        name: "", op: op, left: operand, right: null,
+        cond: null, then_e: null, else_e: null,
+        callee: null, args: [], cast_ty: null, member: "",
+        is_lvalue: op == "*",
+    }
+}
+
+fn make_call(callee: CExpr, args: [CExpr], line: i32) -> CExpr {
+    return CExpr {
+        kind: CExprKind.EXPR_CALL, ty: null, line: line,
+        int_val: 0, float_val: 0.0, char_val: 0, str_val: "",
+        name: "", op: "", left: null, right: null,
+        cond: null, then_e: null, else_e: null,
+        callee: callee, args: args, cast_ty: null, member: "",
+        is_lvalue: false,
+    }
+}
+
+fn make_assign(op: str, left: CExpr, right: CExpr, line: i32) -> CExpr {
+    return CExpr {
+        kind: CExprKind.EXPR_ASSIGN, ty: null, line: line,
+        int_val: 0, float_val: 0.0, char_val: 0, str_val: "",
+        name: "", op: op, left: left, right: right,
+        cond: null, then_e: null, else_e: null,
+        callee: null, args: [], cast_ty: null, member: "",
+        is_lvalue: false,
+    }
+}
+
+fn make_index(array: CExpr, index: CExpr, line: i32) -> CExpr {
+    return CExpr {
+        kind: CExprKind.EXPR_INDEX, ty: null, line: line,
+        int_val: 0, float_val: 0.0, char_val: 0, str_val: "",
+        name: "", op: "", left: array, right: index,
+        cond: null, then_e: null, else_e: null,
+        callee: null, args: [], cast_ty: null, member: "",
+        is_lvalue: true,
+    }
+}
+
+fn make_member(obj: CExpr, field: str, arrow: bool, line: i32) -> CExpr {
+    let kind = CExprKind.EXPR_MEMBER
+    if arrow { kind = CExprKind.EXPR_ARROW }
+    return CExpr {
+        kind: kind, ty: null, line: line,
+        int_val: 0, float_val: 0.0, char_val: 0, str_val: "",
+        name: "", op: "", left: obj, right: null,
+        cond: null, then_e: null, else_e: null,
+        callee: null, args: [], cast_ty: null, member: field,
+        is_lvalue: true,
+    }
+}
+
+fn make_cast(ty: CType, expr: CExpr, line: i32) -> CExpr {
+    return CExpr {
+        kind: CExprKind.EXPR_CAST, ty: null, line: line,
+        int_val: 0, float_val: 0.0, char_val: 0, str_val: "",
+        name: "", op: "", left: expr, right: null,
+        cond: null, then_e: null, else_e: null,
+        callee: null, args: [], cast_ty: ty, member: "",
+        is_lvalue: false,
+    }
+}
+
+fn make_ternary(cond: CExpr, then_e: CExpr, else_e: CExpr, line: i32) -> CExpr {
+    return CExpr {
+        kind: CExprKind.EXPR_TERNARY, ty: null, line: line,
+        int_val: 0, float_val: 0.0, char_val: 0, str_val: "",
+        name: "", op: "", left: null, right: null,
+        cond: cond, then_e: then_e, else_e: else_e,
+        callee: null, args: [], cast_ty: null, member: "",
+        is_lvalue: false,
+    }
+}
+
+// ─── Statements ───────────────────────────────────────────────────────────────
+
+enum CStmtKind {
+    STMT_EXPR,
+    STMT_RETURN,
+    STMT_IF,
+    STMT_WHILE,
+    STMT_DO_WHILE,
+    STMT_FOR,
+    STMT_BLOCK,
+    STMT_BREAK,
+    STMT_CONTINUE,
+    STMT_GOTO,
+    STMT_LABEL,
+    STMT_SWITCH,
+    STMT_CASE,
+    STMT_DEFAULT,
+    STMT_DECL,
+}
+
+struct CStmt {
+    kind: CStmtKind,
+    line: i32,
+
+    // STMT_EXPR / STMT_RETURN
+    expr: CExpr,
+    // STMT_IF
+    cond: CExpr,
+    then_s: CStmt,
+    else_s: CStmt,
+    // STMT_WHILE / STMT_DO_WHILE / STMT_FOR
+    init: CStmt,
+    inc: CExpr,
+    body: CStmt,
+    // STMT_BLOCK
+    stmts: [CStmt],
+    // STMT_GOTO / STMT_LABEL
+    label: str,
+    // STMT_SWITCH / STMT_CASE
+    switch_expr: CExpr,
+    case_val: CExpr,
+    // STMT_DECL
+    decl: CVarDecl,
+}
+
+struct CVarDecl {
+    name: str,
+    ty: CType,
+    init: CExpr,
+    is_static: bool,
+    is_extern: bool,
+    is_const: bool,
+    line: i32,
+}
+
+fn make_var_decl(name: str, ty: CType, init: CExpr, line: i32) -> CVarDecl {
+    return CVarDecl {
+        name: name, ty: ty, init: init,
+        is_static: false, is_extern: false, is_const: false,
+        line: line,
+    }
+}
+
+fn make_expr_stmt(expr: CExpr, line: i32) -> CStmt {
+    return CStmt {
+        kind: CStmtKind.STMT_EXPR, line: line,
+        expr: expr, cond: null, then_s: null, else_s: null,
+        init: null, inc: null, body: null, stmts: [],
+        label: "", switch_expr: null, case_val: null, decl: null,
+    }
+}
+
+fn make_return_stmt(expr: CExpr, line: i32) -> CStmt {
+    return CStmt {
+        kind: CStmtKind.STMT_RETURN, line: line,
+        expr: expr, cond: null, then_s: null, else_s: null,
+        init: null, inc: null, body: null, stmts: [],
+        label: "", switch_expr: null, case_val: null, decl: null,
+    }
+}
+
+fn make_if_stmt(cond: CExpr, then_s: CStmt, else_s: CStmt, line: i32) -> CStmt {
+    return CStmt {
+        kind: CStmtKind.STMT_IF, line: line,
+        expr: null, cond: cond, then_s: then_s, else_s: else_s,
+        init: null, inc: null, body: null, stmts: [],
+        label: "", switch_expr: null, case_val: null, decl: null,
+    }
+}
+
+fn make_while_stmt(cond: CExpr, body: CStmt, line: i32) -> CStmt {
+    return CStmt {
+        kind: CStmtKind.STMT_WHILE, line: line,
+        expr: null, cond: cond, then_s: null, else_s: null,
+        init: null, inc: null, body: body, stmts: [],
+        label: "", switch_expr: null, case_val: null, decl: null,
+    }
+}
+
+fn make_for_stmt(init: CStmt, cond: CExpr, inc: CExpr, body: CStmt, line: i32) -> CStmt {
+    return CStmt {
+        kind: CStmtKind.STMT_FOR, line: line,
+        expr: null, cond: cond, then_s: null, else_s: null,
+        init: init, inc: inc, body: body, stmts: [],
+        label: "", switch_expr: null, case_val: null, decl: null,
+    }
+}
+
+fn make_block_stmt(stmts: [CStmt], line: i32) -> CStmt {
+    return CStmt {
+        kind: CStmtKind.STMT_BLOCK, line: line,
+        expr: null, cond: null, then_s: null, else_s: null,
+        init: null, inc: null, body: null, stmts: stmts,
+        label: "", switch_expr: null, case_val: null, decl: null,
+    }
+}
+
+fn make_decl_stmt(decl: CVarDecl, line: i32) -> CStmt {
+    return CStmt {
+        kind: CStmtKind.STMT_DECL, line: line,
+        expr: null, cond: null, then_s: null, else_s: null,
+        init: null, inc: null, body: null, stmts: [],
+        label: "", switch_expr: null, case_val: null, decl: decl,
+    }
+}
+
+fn make_break_stmt(line: i32) -> CStmt {
+    return CStmt {
+        kind: CStmtKind.STMT_BREAK, line: line,
+        expr: null, cond: null, then_s: null, else_s: null,
+        init: null, inc: null, body: null, stmts: [],
+        label: "", switch_expr: null, case_val: null, decl: null,
+    }
+}
+
+fn make_continue_stmt(line: i32) -> CStmt {
+    return CStmt {
+        kind: CStmtKind.STMT_CONTINUE, line: line,
+        expr: null, cond: null, then_s: null, else_s: null,
+        init: null, inc: null, body: null, stmts: [],
+        label: "", switch_expr: null, case_val: null, decl: null,
+    }
+}
+
+// ─── Top-level declarations ───────────────────────────────────────────────────
+
+struct CParam {
+    name: str,
+    ty: CType,
+    line: i32,
+}
+
+struct CFuncDecl {
+    name: str,
+    ret_type: CType,
+    params: [CParam],
+    is_variadic: bool,
+    body: CStmt,      // null for forward declarations
+    is_static: bool,
+    is_extern: bool,
+    line: i32,
+}
+
+struct CStructDecl {
+    tag: str,
+    fields: [CVarDecl],
+    is_union: bool,
+    line: i32,
+}
+
+struct CEnumDecl {
+    tag: str,
+    members: [{str: i32}],   // list of {name: value} pairs
+    line: i32,
+}
+
+struct CTypedefDecl {
+    alias: str,
+    ty: CType,
+    line: i32,
+}
+
+enum CTopDeclKind {
+    TOPDECL_FUNC,
+    TOPDECL_GVAR,
+    TOPDECL_STRUCT,
+    TOPDECL_ENUM,
+    TOPDECL_TYPEDEF,
+}
+
+struct CTopDecl {
+    kind: CTopDeclKind,
+    func: CFuncDecl,
+    gvar: CVarDecl,
+    struct_d: CStructDecl,
+    enum_d: CEnumDecl,
+    typedef_d: CTypedefDecl,
+    line: i32,
+}
+
+fn make_func_topdecl(func: CFuncDecl) -> CTopDecl {
+    return CTopDecl {
+        kind: CTopDeclKind.TOPDECL_FUNC, func: func,
+        gvar: null, struct_d: null, enum_d: null, typedef_d: null,
+        line: func.line,
+    }
+}
+
+fn make_gvar_topdecl(gvar: CVarDecl) -> CTopDecl {
+    return CTopDecl {
+        kind: CTopDeclKind.TOPDECL_GVAR, func: null,
+        gvar: gvar, struct_d: null, enum_d: null, typedef_d: null,
+        line: gvar.line,
+    }
+}
+
+struct CProgram {
+    decls: [CTopDecl],
+    source_file: str,
+}

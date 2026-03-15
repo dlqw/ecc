@@ -1,0 +1,563 @@
+// ecc/semantic.ed - Semantic Analysis for the C compiler
+// Part of the Eidos C Compiler (ecc)
+//
+// Performs:
+//   - Symbol resolution
+//   - Type checking
+//   - Type inference for expressions
+
+import std/string;
+import std/io;
+import ecc/ast *
+
+// ─── Symbol table ─────────────────────────────────────────────────────────────
+
+struct Symbol {
+    name: str,
+    ty: CType,
+    offset: i32,    // stack offset (for locals) or 0 (for globals)
+    is_global: bool,
+    is_func: bool,
+    line: i32,
+}
+
+struct Scope {
+    symbols: [{str: Symbol}],
+    parent: Scope,
+}
+
+fn scope_new(parent: Scope) -> Scope {
+    return Scope { symbols: [{}], parent: parent }
+}
+
+fn scope_define(sc: Scope, name: str, sym: Symbol) {
+    let top = sc.symbols.get(sc.symbols.len() - 1)
+    top.set(name, sym)
+}
+
+fn scope_lookup(sc: Scope, name: str) -> Symbol {
+    let i = sc.symbols.len() - 1
+    while i >= 0 {
+        let frame = sc.symbols.get(i)
+        if frame.has(name) {
+            return frame.get(name)
+        }
+        i -= 1
+    }
+    if sc.parent != null {
+        return scope_lookup(sc.parent, name)
+    }
+    return null
+}
+
+fn scope_push(sc: Scope) {
+    sc.symbols.push({})
+}
+
+fn scope_pop(sc: Scope) {
+    sc.symbols.pop()
+}
+
+// ─── Semantic analyser state ──────────────────────────────────────────────────
+
+struct SemanticCtx {
+    scope: Scope,
+    current_func_ret: CType,
+    errors: [str],
+    struct_defs: [{str: CStructDecl}],
+    enum_defs: [{str: CEnumDecl}],
+    typedef_map: [{str: CType}],
+    label_set: [{str: bool}],
+    string_pool: [str],
+}
+
+fn semctx_new() -> SemanticCtx {
+    let global_scope = Scope { symbols: [{}], parent: null }
+    return SemanticCtx {
+        scope: global_scope,
+        current_func_ret: null,
+        errors: [],
+        struct_defs: [{}],
+        enum_defs: [{}],
+        typedef_map: [{}],
+        label_set: [{}],
+        string_pool: [],
+    }
+}
+
+fn sem_error(ctx: SemanticCtx, line: i32, msg: str) {
+    ctx.errors.push("error at line " + str(line) + ": " + msg)
+}
+
+fn sem_warn(ctx: SemanticCtx, line: i32, msg: str) {
+    io.eprintln("warning at line " + str(line) + ": " + msg)
+}
+
+fn intern_string(ctx: SemanticCtx, s: str) -> i32 {
+    let i = 0
+    for existing in ctx.string_pool {
+        if existing == s {
+            return i
+        }
+        i += 1
+    }
+    ctx.string_pool.push(s)
+    return ctx.string_pool.len() - 1
+}
+
+// ─── Type compatibility ───────────────────────────────────────────────────────
+
+fn types_compatible(a: CType, b: CType) -> bool {
+    if a == null || b == null { return false }
+    if a.kind == b.kind {
+        if a.kind == CTypeKind.TY_PTR {
+            return types_compatible(a.base, b.base)
+        }
+        return true
+    }
+    // Allow int/long/char conversions
+    if is_integer_type(a) && is_integer_type(b) { return true }
+    // Allow pointer-to-void conversions
+    if a.kind == CTypeKind.TY_PTR && b.kind == CTypeKind.TY_PTR {
+        if a.base != null && a.base.kind == CTypeKind.TY_VOID { return true }
+        if b.base != null && b.base.kind == CTypeKind.TY_VOID { return true }
+    }
+    return false
+}
+
+fn usual_arithmetic_conversion(a: CType, b: CType) -> CType {
+    if a == null { return b }
+    if b == null { return a }
+    if a.kind == CTypeKind.TY_DOUBLE || b.kind == CTypeKind.TY_DOUBLE {
+        return CType { kind: CTypeKind.TY_DOUBLE, base: null, arr_elem: null, arr_size: 0, tag: "", ret_type: null, params: [], is_variadic: false, size: 8, align: 8 }
+    }
+    if a.kind == CTypeKind.TY_FLOAT || b.kind == CTypeKind.TY_FLOAT {
+        return CType { kind: CTypeKind.TY_FLOAT, base: null, arr_elem: null, arr_size: 0, tag: "", ret_type: null, params: [], is_variadic: false, size: 4, align: 4 }
+    }
+    if a.kind == CTypeKind.TY_LONG || b.kind == CTypeKind.TY_LONG {
+        return make_long_type()
+    }
+    return make_int_type()
+}
+
+// ─── Expression type resolution ───────────────────────────────────────────────
+
+fn resolve_expr_type(ctx: SemanticCtx, expr: CExpr) -> CType {
+    if expr == null { return null }
+    if expr.ty != null { return expr.ty }
+
+    let ty = null
+
+    match expr.kind {
+        CExprKind.EXPR_INT_LIT  => { ty = make_int_type() }
+        CExprKind.EXPR_FLOAT_LIT => { ty = make_float_lit_type() }
+        CExprKind.EXPR_CHAR_LIT => { ty = make_char_type() }
+        CExprKind.EXPR_STRING_LIT => {
+            ty = make_ptr_type(make_char_type())
+            intern_string(ctx, expr.str_val)
+        }
+        CExprKind.EXPR_IDENT => {
+            let sym = scope_lookup(ctx.scope, expr.name)
+            if sym == null {
+                sem_error(ctx, expr.line, "undefined symbol: " + expr.name)
+                ty = make_int_type()
+            } else {
+                ty = sym.ty
+            }
+        }
+        CExprKind.EXPR_BINARY => {
+            let lt = resolve_expr_type(ctx, expr.left)
+            let rt = resolve_expr_type(ctx, expr.right)
+            match expr.op {
+                "==" => { ty = make_int_type() }
+                "!=" => { ty = make_int_type() }
+                "<"  => { ty = make_int_type() }
+                ">"  => { ty = make_int_type() }
+                "<=" => { ty = make_int_type() }
+                ">=" => { ty = make_int_type() }
+                "&&" => { ty = make_int_type() }
+                "||" => { ty = make_int_type() }
+                ","  => { ty = rt }
+                "+"  => {
+                    if lt != null && lt.kind == CTypeKind.TY_PTR { ty = lt }
+                    elif rt != null && rt.kind == CTypeKind.TY_PTR { ty = rt }
+                    else { ty = usual_arithmetic_conversion(lt, rt) }
+                }
+                "-"  => {
+                    if lt != null && lt.kind == CTypeKind.TY_PTR {
+                        if rt != null && rt.kind == CTypeKind.TY_PTR { ty = make_long_type() }
+                        else { ty = lt }
+                    } else {
+                        ty = usual_arithmetic_conversion(lt, rt)
+                    }
+                }
+                _    => { ty = usual_arithmetic_conversion(lt, rt) }
+            }
+        }
+        CExprKind.EXPR_UNARY => {
+            let ot = resolve_expr_type(ctx, expr.left)
+            match expr.op {
+                "&"  => { ty = make_ptr_type(ot) }
+                "*"  => {
+                    if ot != null && ot.kind == CTypeKind.TY_PTR { ty = ot.base }
+                    elif ot != null && ot.kind == CTypeKind.TY_ARRAY { ty = ot.arr_elem }
+                    else {
+                        sem_error(ctx, expr.line, "dereference of non-pointer")
+                        ty = make_int_type()
+                    }
+                }
+                "!"  => { ty = make_int_type() }
+                "-"  => { ty = ot }
+                "~"  => { ty = make_int_type() }
+                "++" => { ty = ot }
+                "--" => { ty = ot }
+                _    => { ty = ot }
+            }
+        }
+        CExprKind.EXPR_ADDR   => {
+            let ot = resolve_expr_type(ctx, expr.left)
+            ty = make_ptr_type(ot)
+        }
+        CExprKind.EXPR_DEREF  => {
+            let ot = resolve_expr_type(ctx, expr.left)
+            if ot != null && ot.kind == CTypeKind.TY_PTR { ty = ot.base }
+            elif ot != null && ot.kind == CTypeKind.TY_ARRAY { ty = ot.arr_elem }
+            else {
+                sem_error(ctx, expr.line, "dereference of non-pointer")
+                ty = make_int_type()
+            }
+        }
+        CExprKind.EXPR_POST_INC => { ty = resolve_expr_type(ctx, expr.left) }
+        CExprKind.EXPR_POST_DEC => { ty = resolve_expr_type(ctx, expr.left) }
+        CExprKind.EXPR_PRE_INC  => { ty = resolve_expr_type(ctx, expr.left) }
+        CExprKind.EXPR_PRE_DEC  => { ty = resolve_expr_type(ctx, expr.left) }
+        CExprKind.EXPR_ASSIGN   => {
+            ty = resolve_expr_type(ctx, expr.left)
+            resolve_expr_type(ctx, expr.right)
+        }
+        CExprKind.EXPR_TERNARY  => {
+            resolve_expr_type(ctx, expr.cond)
+            let tt = resolve_expr_type(ctx, expr.then_e)
+            let et = resolve_expr_type(ctx, expr.else_e)
+            ty = usual_arithmetic_conversion(tt, et)
+        }
+        CExprKind.EXPR_CALL => {
+            let ct = resolve_expr_type(ctx, expr.callee)
+            if ct != null && ct.kind == CTypeKind.TY_FUNC {
+                ty = ct.ret_type
+            } elif ct != null && ct.kind == CTypeKind.TY_PTR && ct.base != null && ct.base.kind == CTypeKind.TY_FUNC {
+                ty = ct.base.ret_type
+            } else {
+                // Unknown function - assume int return
+                ty = make_int_type()
+            }
+            for arg in expr.args {
+                resolve_expr_type(ctx, arg)
+            }
+        }
+        CExprKind.EXPR_INDEX => {
+            let at = resolve_expr_type(ctx, expr.left)
+            resolve_expr_type(ctx, expr.right)
+            if at != null && at.kind == CTypeKind.TY_PTR { ty = at.base }
+            elif at != null && at.kind == CTypeKind.TY_ARRAY { ty = at.arr_elem }
+            else {
+                sem_error(ctx, expr.line, "index on non-array/pointer")
+                ty = make_int_type()
+            }
+        }
+        CExprKind.EXPR_MEMBER => {
+            let obj_t = resolve_expr_type(ctx, expr.left)
+            // struct field lookup would go here
+            // simplified: return int
+            ty = make_int_type()
+        }
+        CExprKind.EXPR_ARROW => {
+            let obj_t = resolve_expr_type(ctx, expr.left)
+            // struct field lookup
+            ty = make_int_type()
+        }
+        CExprKind.EXPR_CAST => {
+            resolve_expr_type(ctx, expr.left)
+            ty = expr.cast_ty
+        }
+        CExprKind.EXPR_SIZEOF_EXPR => { ty = make_long_type() }
+        CExprKind.EXPR_SIZEOF_TYPE => { ty = make_long_type() }
+        _ => { ty = make_int_type() }
+    }
+
+    expr.ty = ty
+    return ty
+}
+
+fn make_float_lit_type() -> CType {
+    return CType {
+        kind: CTypeKind.TY_DOUBLE, base: null, arr_elem: null,
+        arr_size: 0, tag: "", ret_type: null, params: [],
+        is_variadic: false, size: 8, align: 8,
+    }
+}
+
+// ─── Statement semantic analysis ─────────────────────────────────────────────
+
+fn analyze_stmt(ctx: SemanticCtx, stmt: CStmt) {
+    if stmt == null { return }
+
+    match stmt.kind {
+        CStmtKind.STMT_EXPR => {
+            if stmt.expr != null {
+                resolve_expr_type(ctx, stmt.expr)
+            }
+        }
+        CStmtKind.STMT_RETURN => {
+            if stmt.expr != null {
+                let t = resolve_expr_type(ctx, stmt.expr)
+                if ctx.current_func_ret != null {
+                    if !types_compatible(ctx.current_func_ret, t) {
+                        sem_warn(ctx, stmt.line, "return type mismatch")
+                    }
+                }
+            }
+        }
+        CStmtKind.STMT_IF => {
+            resolve_expr_type(ctx, stmt.cond)
+            analyze_stmt(ctx, stmt.then_s)
+            if stmt.else_s != null {
+                analyze_stmt(ctx, stmt.else_s)
+            }
+        }
+        CStmtKind.STMT_WHILE => {
+            resolve_expr_type(ctx, stmt.cond)
+            analyze_stmt(ctx, stmt.body)
+        }
+        CStmtKind.STMT_DO_WHILE => {
+            analyze_stmt(ctx, stmt.body)
+            resolve_expr_type(ctx, stmt.cond)
+        }
+        CStmtKind.STMT_FOR => {
+            scope_push(ctx.scope)
+            if stmt.init != null { analyze_stmt(ctx, stmt.init) }
+            if stmt.cond != null { resolve_expr_type(ctx, stmt.cond) }
+            if stmt.inc  != null { resolve_expr_type(ctx, stmt.inc) }
+            analyze_stmt(ctx, stmt.body)
+            scope_pop(ctx.scope)
+        }
+        CStmtKind.STMT_BLOCK => {
+            scope_push(ctx.scope)
+            for s in stmt.stmts {
+                analyze_stmt(ctx, s)
+            }
+            scope_pop(ctx.scope)
+        }
+        CStmtKind.STMT_DECL => {
+            let vd = stmt.decl
+            if vd.init != null {
+                resolve_expr_type(ctx, vd.init)
+            }
+            let sym = Symbol {
+                name: vd.name, ty: vd.ty, offset: 0,
+                is_global: false, is_func: false, line: vd.line,
+            }
+            scope_define(ctx.scope, vd.name, sym)
+        }
+        CStmtKind.STMT_SWITCH => {
+            resolve_expr_type(ctx, stmt.switch_expr)
+            analyze_stmt(ctx, stmt.body)
+        }
+        CStmtKind.STMT_CASE => {
+            if stmt.case_val != null {
+                resolve_expr_type(ctx, stmt.case_val)
+            }
+        }
+        CStmtKind.STMT_LABEL => {
+            let top = ctx.label_set.get(ctx.label_set.len() - 1)
+            top.set(stmt.label, true)
+            analyze_stmt(ctx, stmt.body)
+        }
+        _ => {}
+    }
+}
+
+// ─── Top-level analysis ───────────────────────────────────────────────────────
+
+fn make_sym(name: str, ty: CType) -> Symbol {
+    return Symbol { name: name, ty: ty, offset: 0, is_global: true, is_func: true, line: 0 }
+}
+
+fn register_stdlib_symbols(ctx: SemanticCtx) {
+    // <stdio.h>
+    let int_ty   = make_int_type()
+    let char_ty  = make_char_type()
+    let void_ty  = make_void_type()
+    let cstr_ty  = make_ptr_type(make_char_type())
+    let voidp_ty = make_ptr_type(make_void_type())
+
+    // int printf(const char *fmt, ...)
+    scope_define(ctx.scope, "printf",
+        make_sym("printf", make_func_type(int_ty, [cstr_ty], true)))
+    // int fprintf(FILE *stream, const char *fmt, ...)
+    scope_define(ctx.scope, "fprintf",
+        make_sym("fprintf", make_func_type(int_ty, [voidp_ty, cstr_ty], true)))
+    // int sprintf(char *buf, const char *fmt, ...)
+    scope_define(ctx.scope, "sprintf",
+        make_sym("sprintf", make_func_type(int_ty, [cstr_ty, cstr_ty], true)))
+    // int scanf(const char *fmt, ...)
+    scope_define(ctx.scope, "scanf",
+        make_sym("scanf", make_func_type(int_ty, [cstr_ty], true)))
+    // int sscanf(const char *buf, const char *fmt, ...)
+    scope_define(ctx.scope, "sscanf",
+        make_sym("sscanf", make_func_type(int_ty, [cstr_ty, cstr_ty], true)))
+    // int puts(const char *s)
+    scope_define(ctx.scope, "puts",
+        make_sym("puts", make_func_type(int_ty, [cstr_ty], false)))
+    // int putchar(int c)
+    scope_define(ctx.scope, "putchar",
+        make_sym("putchar", make_func_type(int_ty, [int_ty], false)))
+    // int getchar()
+    scope_define(ctx.scope, "getchar",
+        make_sym("getchar", make_func_type(int_ty, [], false)))
+    // FILE* fopen(const char*, const char*)
+    scope_define(ctx.scope, "fopen",
+        make_sym("fopen", make_func_type(voidp_ty, [cstr_ty, cstr_ty], false)))
+    // int fclose(FILE*)
+    scope_define(ctx.scope, "fclose",
+        make_sym("fclose", make_func_type(int_ty, [voidp_ty], false)))
+
+    // <stdlib.h>
+    // void* malloc(int size)
+    scope_define(ctx.scope, "malloc",
+        make_sym("malloc", make_func_type(voidp_ty, [make_long_type()], false)))
+    // void* calloc(int n, int size)
+    scope_define(ctx.scope, "calloc",
+        make_sym("calloc", make_func_type(voidp_ty, [make_long_type(), make_long_type()], false)))
+    // void* realloc(void*, int size)
+    scope_define(ctx.scope, "realloc",
+        make_sym("realloc", make_func_type(voidp_ty, [voidp_ty, make_long_type()], false)))
+    // void free(void*)
+    scope_define(ctx.scope, "free",
+        make_sym("free", make_func_type(void_ty, [voidp_ty], false)))
+    // void exit(int)
+    scope_define(ctx.scope, "exit",
+        make_sym("exit", make_func_type(void_ty, [int_ty], false)))
+    // int atoi(const char*)
+    scope_define(ctx.scope, "atoi",
+        make_sym("atoi", make_func_type(int_ty, [cstr_ty], false)))
+    // int abs(int)
+    scope_define(ctx.scope, "abs",
+        make_sym("abs", make_func_type(int_ty, [int_ty], false)))
+
+    // <string.h>
+    // int strlen(const char*)
+    scope_define(ctx.scope, "strlen",
+        make_sym("strlen", make_func_type(make_long_type(), [cstr_ty], false)))
+    // char* strcpy(char*, const char*)
+    scope_define(ctx.scope, "strcpy",
+        make_sym("strcpy", make_func_type(cstr_ty, [cstr_ty, cstr_ty], false)))
+    // char* strcat(char*, const char*)
+    scope_define(ctx.scope, "strcat",
+        make_sym("strcat", make_func_type(cstr_ty, [cstr_ty, cstr_ty], false)))
+    // int strcmp(const char*, const char*)
+    scope_define(ctx.scope, "strcmp",
+        make_sym("strcmp", make_func_type(int_ty, [cstr_ty, cstr_ty], false)))
+    // int strncmp(const char*, const char*, int)
+    scope_define(ctx.scope, "strncmp",
+        make_sym("strncmp", make_func_type(int_ty, [cstr_ty, cstr_ty, make_long_type()], false)))
+    // char* strncpy(char*, const char*, int)
+    scope_define(ctx.scope, "strncpy",
+        make_sym("strncpy", make_func_type(cstr_ty, [cstr_ty, cstr_ty, make_long_type()], false)))
+    // void* memset(void*, int, int)
+    scope_define(ctx.scope, "memset",
+        make_sym("memset", make_func_type(voidp_ty, [voidp_ty, int_ty, make_long_type()], false)))
+    // void* memcpy(void*, const void*, int)
+    scope_define(ctx.scope, "memcpy",
+        make_sym("memcpy", make_func_type(voidp_ty, [voidp_ty, voidp_ty, make_long_type()], false)))
+
+    // <math.h>
+    scope_define(ctx.scope, "sqrt",
+        make_sym("sqrt", make_func_type(make_void_type(), [], false)))
+    scope_define(ctx.scope, "pow",
+        make_sym("pow", make_func_type(make_void_type(), [], false)))
+
+    // Common globals
+    // extern FILE* stdin, stdout, stderr
+    scope_define(ctx.scope, "stdin",  Symbol { name: "stdin",  ty: voidp_ty, offset: 0, is_global: true, is_func: false, line: 0 })
+    scope_define(ctx.scope, "stdout", Symbol { name: "stdout", ty: voidp_ty, offset: 0, is_global: true, is_func: false, line: 0 })
+    scope_define(ctx.scope, "stderr", Symbol { name: "stderr", ty: voidp_ty, offset: 0, is_global: true, is_func: false, line: 0 })
+    scope_define(ctx.scope, "NULL",   Symbol { name: "NULL",   ty: voidp_ty, offset: 0, is_global: true, is_func: false, line: 0 })
+    scope_define(ctx.scope, "EOF",    Symbol { name: "EOF",    ty: int_ty,   offset: 0, is_global: true, is_func: false, line: 0 })
+}
+
+fn analyze_program(prog: CProgram) -> SemanticCtx {
+    let ctx = semctx_new()
+
+    // Pre-register standard C library functions
+    register_stdlib_symbols(ctx)
+
+    // First pass: register all global symbols
+    for decl in prog.decls {
+        match decl.kind {
+            CTopDeclKind.TOPDECL_FUNC => {
+                let fd = decl.func
+                let param_types = []
+                for param in fd.params {
+                    param_types.push(param.ty)
+                }
+                let func_ty = make_func_type(fd.ret_type, param_types, fd.is_variadic)
+                let sym = Symbol {
+                    name: fd.name, ty: func_ty, offset: 0,
+                    is_global: true, is_func: true, line: fd.line,
+                }
+                scope_define(ctx.scope, fd.name, sym)
+            }
+            CTopDeclKind.TOPDECL_GVAR => {
+                let vd = decl.gvar
+                let sym = Symbol {
+                    name: vd.name, ty: vd.ty, offset: 0,
+                    is_global: true, is_func: false, line: vd.line,
+                }
+                scope_define(ctx.scope, vd.name, sym)
+            }
+            _ => {}
+        }
+    }
+
+    // Second pass: analyze function bodies
+    for decl in prog.decls {
+        match decl.kind {
+            CTopDeclKind.TOPDECL_FUNC => {
+                let fd = decl.func
+                if fd.body != null {
+                    scope_push(ctx.scope)
+                    ctx.current_func_ret = fd.ret_type
+                    // Register parameters
+                    for param in fd.params {
+                        let sym = Symbol {
+                            name: param.name, ty: param.ty, offset: 0,
+                            is_global: false, is_func: false, line: param.line,
+                        }
+                        scope_define(ctx.scope, param.name, sym)
+                    }
+                    ctx.label_set.push({})
+                    analyze_stmt(ctx, fd.body)
+                    ctx.label_set.pop()
+                    scope_pop(ctx.scope)
+                }
+            }
+            CTopDeclKind.TOPDECL_GVAR => {
+                let vd = decl.gvar
+                if vd.init != null {
+                    resolve_expr_type(ctx, vd.init)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if ctx.errors.len() > 0 {
+        for err in ctx.errors {
+            io.eprintln(err)
+        }
+        panic("semantic errors")
+    }
+
+    return ctx
+}

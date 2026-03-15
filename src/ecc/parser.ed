@@ -1,0 +1,1145 @@
+// ecc/parser.ed - C Language Parser
+// Part of the Eidos C Compiler (ecc)
+//
+// Implements a recursive descent parser for C.
+// Produces a CProgram AST.
+
+import std/string;
+import std/io;
+import ecc/ast *
+
+// ─── Parser state ─────────────────────────────────────────────────────────────
+
+struct CParser {
+    tokens: [CToken],
+    pos: i32,
+    filename: str,
+    // typedef name registry
+    typedefs: [{str: bool}],
+}
+
+fn parser_new(tokens: [CToken], filename: str) -> CParser {
+    return CParser {
+        tokens: tokens,
+        pos: 0,
+        filename: filename,
+        typedefs: [{}],
+    }
+}
+
+fn parser_cur(p: CParser) -> CToken {
+    return p.tokens.get(p.pos)
+}
+
+fn parser_peek(p: CParser, offset: i32) -> CToken {
+    let idx = p.pos + offset
+    if idx >= p.tokens.len() {
+        return p.tokens.get(p.tokens.len() - 1)
+    }
+    return p.tokens.get(idx)
+}
+
+fn parser_advance(p: CParser) -> CToken {
+    let tok = parser_cur(p)
+    if p.pos < p.tokens.len() - 1 {
+        p.pos += 1
+    }
+    return tok
+}
+
+fn parser_check(p: CParser, kind: CTokenKind) -> bool {
+    return parser_cur(p).kind == kind
+}
+
+fn parser_match(p: CParser, kind: CTokenKind) -> bool {
+    if parser_check(p, kind) {
+        parser_advance(p)
+        return true
+    }
+    return false
+}
+
+fn parser_expect(p: CParser, kind: CTokenKind) -> CToken {
+    if !parser_check(p, kind) {
+        let tok = parser_cur(p)
+        io.eprintln(p.filename + ":" + str(tok.line) + ":" + str(tok.col) +
+                    ": parse error: unexpected token '" + tok.text + "'")
+        panic("parse error")
+    }
+    return parser_advance(p)
+}
+
+fn parser_error(p: CParser, msg: str) {
+    let tok = parser_cur(p)
+    io.eprintln(p.filename + ":" + str(tok.line) + ":" + str(tok.col) + ": " + msg)
+    panic("parse error")
+}
+
+fn push_scope(p: CParser) {
+    p.typedefs.push({})
+}
+
+fn pop_scope(p: CParser) {
+    p.typedefs.pop()
+}
+
+fn register_typedef(p: CParser, name: str) {
+    let top = p.typedefs.get(p.typedefs.len() - 1)
+    top.set(name, true)
+}
+
+fn is_typedef_name(p: CParser, name: str) -> bool {
+    let i = p.typedefs.len() - 1
+    while i >= 0 {
+        let scope = p.typedefs.get(i)
+        if scope.has(name) {
+            return true
+        }
+        i -= 1
+    }
+    return false
+}
+
+// ─── Type parsing ─────────────────────────────────────────────────────────────
+
+// Checks if the current token starts a type specifier
+fn is_type_start(p: CParser) -> bool {
+    let tok = parser_cur(p)
+    match tok.kind {
+        CTokenKind.TK_VOID     => return true
+        CTokenKind.TK_CHAR     => return true
+        CTokenKind.TK_SHORT    => return true
+        CTokenKind.TK_INT      => return true
+        CTokenKind.TK_LONG     => return true
+        CTokenKind.TK_FLOAT    => return true
+        CTokenKind.TK_DOUBLE   => return true
+        CTokenKind.TK_SIGNED   => return true
+        CTokenKind.TK_UNSIGNED => return true
+        CTokenKind.TK_STRUCT   => return true
+        CTokenKind.TK_UNION    => return true
+        CTokenKind.TK_ENUM     => return true
+        CTokenKind.TK_CONST    => return true
+        CTokenKind.TK_VOLATILE => return true
+        CTokenKind.TK_IDENT    => return is_typedef_name(p, tok.text)
+        _                      => return false
+    }
+}
+
+// Parse declaration specifiers and return the base type
+fn parse_declspec(p: CParser) -> CType {
+    let is_unsigned = false
+    let is_long = false
+    let is_short = false
+    let base_kind = CTypeKind.TY_INT
+    let has_base = false
+    let is_const = false
+
+    while true {
+        let tok = parser_cur(p)
+
+        if tok.kind == CTokenKind.TK_CONST || tok.kind == CTokenKind.TK_VOLATILE {
+            if tok.kind == CTokenKind.TK_CONST { is_const = true }
+            parser_advance(p)
+            continue
+        }
+
+        if tok.kind == CTokenKind.TK_UNSIGNED {
+            is_unsigned = true
+            parser_advance(p)
+            continue
+        }
+
+        if tok.kind == CTokenKind.TK_SIGNED {
+            is_unsigned = false
+            parser_advance(p)
+            continue
+        }
+
+        if tok.kind == CTokenKind.TK_LONG {
+            is_long = true
+            parser_advance(p)
+            continue
+        }
+
+        if tok.kind == CTokenKind.TK_SHORT {
+            is_short = true
+            parser_advance(p)
+            continue
+        }
+
+        if tok.kind == CTokenKind.TK_VOID {
+            has_base = true
+            base_kind = CTypeKind.TY_VOID
+            parser_advance(p)
+            break
+        }
+
+        if tok.kind == CTokenKind.TK_CHAR {
+            has_base = true
+            if is_unsigned {
+                base_kind = CTypeKind.TY_UCHAR
+            } else {
+                base_kind = CTypeKind.TY_CHAR
+            }
+            parser_advance(p)
+            break
+        }
+
+        if tok.kind == CTokenKind.TK_INT {
+            has_base = true
+            parser_advance(p)
+            continue
+        }
+
+        if tok.kind == CTokenKind.TK_FLOAT {
+            has_base = true
+            base_kind = CTypeKind.TY_FLOAT
+            parser_advance(p)
+            break
+        }
+
+        if tok.kind == CTokenKind.TK_DOUBLE {
+            has_base = true
+            base_kind = CTypeKind.TY_DOUBLE
+            parser_advance(p)
+            break
+        }
+
+        if tok.kind == CTokenKind.TK_STRUCT || tok.kind == CTokenKind.TK_UNION {
+            return parse_struct_or_union_spec(p)
+        }
+
+        if tok.kind == CTokenKind.TK_ENUM {
+            return parse_enum_spec(p)
+        }
+
+        if tok.kind == CTokenKind.TK_IDENT && is_typedef_name(p, tok.text) {
+            // Use typedef
+            parser_advance(p)
+            return CType {
+                kind: CTypeKind.TY_INT, base: null, arr_elem: null,
+                arr_size: 0, tag: tok.text, ret_type: null, params: [],
+                is_variadic: false, size: 4, align: 4,
+            }
+        }
+
+        break
+    }
+
+    // Determine the actual type from signedness + size modifiers
+    if base_kind == CTypeKind.TY_INT || !has_base {
+        if is_long {
+            if is_unsigned {
+                return make_long_type()  // use long for ulong too, simplified
+            }
+            return make_long_type()
+        }
+        if is_short {
+            return CType {
+                kind: CTypeKind.TY_SHORT, base: null, arr_elem: null,
+                arr_size: 0, tag: "", ret_type: null, params: [],
+                is_variadic: false, size: 2, align: 2,
+            }
+        }
+        if is_unsigned {
+            return CType {
+                kind: CTypeKind.TY_UINT, base: null, arr_elem: null,
+                arr_size: 0, tag: "", ret_type: null, params: [],
+                is_variadic: false, size: 4, align: 4,
+            }
+        }
+        return make_int_type()
+    }
+
+    return CType {
+        kind: base_kind, base: null, arr_elem: null,
+        arr_size: 0, tag: "", ret_type: null, params: [],
+        is_variadic: false,
+        size: if base_kind == CTypeKind.TY_CHAR { 1 } elif base_kind == CTypeKind.TY_VOID { 0 } else { 4 },
+        align: if base_kind == CTypeKind.TY_CHAR { 1 } elif base_kind == CTypeKind.TY_VOID { 1 } else { 4 },
+    }
+}
+
+fn parse_struct_or_union_spec(p: CParser) -> CType {
+    let is_union = parser_cur(p).kind == CTokenKind.TK_UNION
+    parser_advance(p)
+    let tag = ""
+    if parser_check(p, CTokenKind.TK_IDENT) {
+        tag = parser_advance(p).text
+    }
+    return CType {
+        kind: CTypeKind.TY_STRUCT, base: null, arr_elem: null,
+        arr_size: 0, tag: tag, ret_type: null, params: [],
+        is_variadic: false, size: 0, align: 1,
+    }
+}
+
+fn parse_enum_spec(p: CParser) -> CType {
+    parser_advance(p)  // consume 'enum'
+    let tag = ""
+    if parser_check(p, CTokenKind.TK_IDENT) {
+        tag = parser_advance(p).text
+    }
+    if parser_check(p, CTokenKind.TK_LBRACE) {
+        parser_advance(p)
+        let val = 0
+        while !parser_check(p, CTokenKind.TK_RBRACE) {
+            parser_expect(p, CTokenKind.TK_IDENT)
+            if parser_match(p, CTokenKind.TK_ASSIGN) {
+                parse_const_expr(p)
+            }
+            parser_match(p, CTokenKind.TK_COMMA)
+        }
+        parser_expect(p, CTokenKind.TK_RBRACE)
+    }
+    return make_int_type()  // enum treated as int
+}
+
+// Parse pointer declarator wrapping a base type
+fn parse_pointers(p: CParser, base: CType) -> CType {
+    let ty = base
+    while parser_match(p, CTokenKind.TK_STAR) {
+        // skip const/volatile qualifiers
+        while parser_cur(p).kind == CTokenKind.TK_CONST ||
+              parser_cur(p).kind == CTokenKind.TK_VOLATILE {
+            parser_advance(p)
+        }
+        ty = make_ptr_type(ty)
+    }
+    return ty
+}
+
+// Parse declarator suffix: array dimensions and function params
+// Returns the name and the full type (wrapping base)
+fn parse_declarator(p: CParser, base: CType) -> {str: CType} {
+    let ty = parse_pointers(p, base)
+    let name = ""
+
+    // Handle grouped declarator: (*name) or (name)
+    if parser_check(p, CTokenKind.TK_LPAREN) {
+        let saved_pos = p.pos
+        parser_advance(p)
+        // If it looks like a pointer declarator
+        if parser_check(p, CTokenKind.TK_STAR) || parser_check(p, CTokenKind.TK_IDENT) {
+            // Parse the inner part later; for now get the name
+            if parser_check(p, CTokenKind.TK_STAR) {
+                parser_advance(p)
+            }
+            if parser_check(p, CTokenKind.TK_IDENT) {
+                name = parser_advance(p).text
+            }
+            parser_expect(p, CTokenKind.TK_RPAREN)
+        } else {
+            p.pos = saved_pos
+        }
+    } elif parser_check(p, CTokenKind.TK_IDENT) {
+        name = parser_advance(p).text
+    }
+
+    // Suffix: [] or ()
+    while true {
+        if parser_check(p, CTokenKind.TK_LBRACKET) {
+            parser_advance(p)
+            let size = 0
+            if !parser_check(p, CTokenKind.TK_RBRACKET) {
+                size = eval_const_int(p, parse_const_expr(p))
+            }
+            parser_expect(p, CTokenKind.TK_RBRACKET)
+            ty = make_array_type(ty, size)
+        } elif parser_check(p, CTokenKind.TK_LPAREN) {
+            let func_info = parse_func_params(p, ty)
+            ty = func_info.get("type")
+            // Propagate named params so parse_top_decl can use them
+            return {"name": name, "type": ty, "named_params": func_info.get("named_params")}
+        } else {
+            break
+        }
+    }
+
+    return {"name": name, "type": ty, "named_params": []}
+}
+
+fn parse_func_params(p: CParser, ret_type: CType) -> {str: CType} {
+    parser_expect(p, CTokenKind.TK_LPAREN)
+    let params = []
+    let named_params = []
+    let variadic = false
+
+    if parser_check(p, CTokenKind.TK_VOID) && parser_peek(p, 1).kind == CTokenKind.TK_RPAREN {
+        parser_advance(p)
+    } elif !parser_check(p, CTokenKind.TK_RPAREN) {
+        while true {
+            if parser_match(p, CTokenKind.TK_ELLIPSIS) {
+                variadic = true
+                break
+            }
+            let pline = parser_cur(p).line
+            let param_base = parse_declspec(p)
+            let decl = parse_declarator(p, param_base)
+            let pname = decl.get("name")
+            let pty = decl.get("type")
+            params.push(pty)
+            named_params.push(CParam { name: pname, ty: pty, line: pline })
+            if !parser_match(p, CTokenKind.TK_COMMA) {
+                break
+            }
+        }
+    }
+
+    parser_expect(p, CTokenKind.TK_RPAREN)
+    let ty = make_func_type(ret_type, params, variadic)
+    return {"type": ty, "named_params": named_params}
+}
+
+// ─── Constant expression evaluation (for array sizes) ────────────────────────
+
+fn parse_const_expr(p: CParser) -> CExpr {
+    return parse_conditional(p)
+}
+
+fn eval_const_int(p: CParser, expr: CExpr) -> i32 {
+    match expr.kind {
+        CExprKind.EXPR_INT_LIT  => return expr.int_val
+        CExprKind.EXPR_CHAR_LIT => return expr.char_val
+        _ => return 0
+    }
+}
+
+// ─── Statement parsing ────────────────────────────────────────────────────────
+
+fn parse_stmt(p: CParser) -> CStmt {
+    let tok = parser_cur(p)
+    let line = tok.line
+
+    match tok.kind {
+        CTokenKind.TK_RETURN => {
+            parser_advance(p)
+            let expr = null
+            if !parser_check(p, CTokenKind.TK_SEMICOLON) {
+                expr = parse_expr(p)
+            }
+            parser_expect(p, CTokenKind.TK_SEMICOLON)
+            return make_return_stmt(expr, line)
+        }
+        CTokenKind.TK_IF => {
+            return parse_if_stmt(p)
+        }
+        CTokenKind.TK_WHILE => {
+            return parse_while_stmt(p)
+        }
+        CTokenKind.TK_DO => {
+            return parse_do_while_stmt(p)
+        }
+        CTokenKind.TK_FOR => {
+            return parse_for_stmt(p)
+        }
+        CTokenKind.TK_BREAK => {
+            parser_advance(p)
+            parser_expect(p, CTokenKind.TK_SEMICOLON)
+            return make_break_stmt(line)
+        }
+        CTokenKind.TK_CONTINUE => {
+            parser_advance(p)
+            parser_expect(p, CTokenKind.TK_SEMICOLON)
+            return make_continue_stmt(line)
+        }
+        CTokenKind.TK_SWITCH => {
+            return parse_switch_stmt(p)
+        }
+        CTokenKind.TK_GOTO => {
+            parser_advance(p)
+            let label = parser_expect(p, CTokenKind.TK_IDENT).text
+            parser_expect(p, CTokenKind.TK_SEMICOLON)
+            return CStmt {
+                kind: CStmtKind.STMT_GOTO, line: line,
+                expr: null, cond: null, then_s: null, else_s: null,
+                init: null, inc: null, body: null, stmts: [],
+                label: label, switch_expr: null, case_val: null, decl: null,
+            }
+        }
+        CTokenKind.TK_LBRACE => {
+            return parse_compound_stmt(p)
+        }
+        CTokenKind.TK_SEMICOLON => {
+            parser_advance(p)
+            return make_block_stmt([], line)
+        }
+        _ => {
+            // Declaration or expression statement
+            if is_type_start(p) {
+                return parse_local_decl(p)
+            }
+            // Check for label: IDENT ':'
+            if tok.kind == CTokenKind.TK_IDENT && parser_peek(p, 1).kind == CTokenKind.TK_COLON {
+                let label = parser_advance(p).text
+                parser_advance(p)  // consume ':'
+                return CStmt {
+                    kind: CStmtKind.STMT_LABEL, line: line,
+                    expr: null, cond: null, then_s: null, else_s: null,
+                    init: null, inc: null, body: parse_stmt(p), stmts: [],
+                    label: label, switch_expr: null, case_val: null, decl: null,
+                }
+            }
+            let expr = parse_expr(p)
+            parser_expect(p, CTokenKind.TK_SEMICOLON)
+            return make_expr_stmt(expr, line)
+        }
+    }
+}
+
+fn parse_if_stmt(p: CParser) -> CStmt {
+    let line = parser_cur(p).line
+    parser_advance(p)  // consume 'if'
+    parser_expect(p, CTokenKind.TK_LPAREN)
+    let cond = parse_expr(p)
+    parser_expect(p, CTokenKind.TK_RPAREN)
+    let then_s = parse_stmt(p)
+    let else_s = null
+    if parser_match(p, CTokenKind.TK_ELSE) {
+        else_s = parse_stmt(p)
+    }
+    return make_if_stmt(cond, then_s, else_s, line)
+}
+
+fn parse_while_stmt(p: CParser) -> CStmt {
+    let line = parser_cur(p).line
+    parser_advance(p)  // consume 'while'
+    parser_expect(p, CTokenKind.TK_LPAREN)
+    let cond = parse_expr(p)
+    parser_expect(p, CTokenKind.TK_RPAREN)
+    let body = parse_stmt(p)
+    return make_while_stmt(cond, body, line)
+}
+
+fn parse_do_while_stmt(p: CParser) -> CStmt {
+    let line = parser_cur(p).line
+    parser_advance(p)  // consume 'do'
+    let body = parse_stmt(p)
+    parser_expect(p, CTokenKind.TK_WHILE)
+    parser_expect(p, CTokenKind.TK_LPAREN)
+    let cond = parse_expr(p)
+    parser_expect(p, CTokenKind.TK_RPAREN)
+    parser_expect(p, CTokenKind.TK_SEMICOLON)
+    return CStmt {
+        kind: CStmtKind.STMT_DO_WHILE, line: line,
+        expr: null, cond: cond, then_s: null, else_s: null,
+        init: null, inc: null, body: body, stmts: [],
+        label: "", switch_expr: null, case_val: null, decl: null,
+    }
+}
+
+fn parse_for_stmt(p: CParser) -> CStmt {
+    let line = parser_cur(p).line
+    parser_advance(p)  // consume 'for'
+    parser_expect(p, CTokenKind.TK_LPAREN)
+    push_scope(p)
+
+    let init = null
+    if !parser_check(p, CTokenKind.TK_SEMICOLON) {
+        if is_type_start(p) {
+            init = parse_local_decl(p)
+        } else {
+            let e = parse_expr(p)
+            parser_expect(p, CTokenKind.TK_SEMICOLON)
+            init = make_expr_stmt(e, line)
+        }
+    } else {
+        parser_advance(p)
+    }
+
+    let cond = null
+    if !parser_check(p, CTokenKind.TK_SEMICOLON) {
+        cond = parse_expr(p)
+    }
+    parser_expect(p, CTokenKind.TK_SEMICOLON)
+
+    let inc = null
+    if !parser_check(p, CTokenKind.TK_RPAREN) {
+        inc = parse_expr(p)
+    }
+    parser_expect(p, CTokenKind.TK_RPAREN)
+
+    let body = parse_stmt(p)
+    pop_scope(p)
+    return make_for_stmt(init, cond, inc, body, line)
+}
+
+fn parse_switch_stmt(p: CParser) -> CStmt {
+    let line = parser_cur(p).line
+    parser_advance(p)  // consume 'switch'
+    parser_expect(p, CTokenKind.TK_LPAREN)
+    let expr = parse_expr(p)
+    parser_expect(p, CTokenKind.TK_RPAREN)
+    let body = parse_compound_stmt(p)
+    return CStmt {
+        kind: CStmtKind.STMT_SWITCH, line: line,
+        expr: null, cond: null, then_s: null, else_s: null,
+        init: null, inc: null, body: body, stmts: [],
+        label: "", switch_expr: expr, case_val: null, decl: null,
+    }
+}
+
+fn parse_compound_stmt(p: CParser) -> CStmt {
+    let line = parser_cur(p).line
+    parser_expect(p, CTokenKind.TK_LBRACE)
+    push_scope(p)
+    let stmts = []
+    while !parser_check(p, CTokenKind.TK_RBRACE) && !parser_check(p, CTokenKind.TK_EOF) {
+        if parser_cur(p).kind == CTokenKind.TK_CASE {
+            let cline = parser_cur(p).line
+            parser_advance(p)
+            let val = parse_const_expr(p)
+            parser_expect(p, CTokenKind.TK_COLON)
+            stmts.push(CStmt {
+                kind: CStmtKind.STMT_CASE, line: cline,
+                expr: null, cond: null, then_s: null, else_s: null,
+                init: null, inc: null, body: null, stmts: [],
+                label: "", switch_expr: null, case_val: val, decl: null,
+            })
+        } elif parser_cur(p).kind == CTokenKind.TK_DEFAULT {
+            let dline = parser_cur(p).line
+            parser_advance(p)
+            parser_expect(p, CTokenKind.TK_COLON)
+            stmts.push(CStmt {
+                kind: CStmtKind.STMT_DEFAULT, line: dline,
+                expr: null, cond: null, then_s: null, else_s: null,
+                init: null, inc: null, body: null, stmts: [],
+                label: "", switch_expr: null, case_val: null, decl: null,
+            })
+        } else {
+            stmts.push(parse_stmt(p))
+        }
+    }
+    parser_expect(p, CTokenKind.TK_RBRACE)
+    pop_scope(p)
+    return make_block_stmt(stmts, line)
+}
+
+fn parse_local_decl(p: CParser) -> CStmt {
+    let line = parser_cur(p).line
+    let base = parse_declspec(p)
+    let decl = parse_declarator(p, base)
+    let name = decl.get("name")
+    let ty = decl.get("type")
+
+    let init = null
+    if parser_match(p, CTokenKind.TK_ASSIGN) {
+        init = parse_assign_expr(p)
+    }
+    parser_expect(p, CTokenKind.TK_SEMICOLON)
+    let vd = make_var_decl(name, ty, init, line)
+    return make_decl_stmt(vd, line)
+}
+
+// ─── Expression parsing ───────────────────────────────────────────────────────
+
+fn parse_expr(p: CParser) -> CExpr {
+    let left = parse_assign_expr(p)
+    while parser_match(p, CTokenKind.TK_COMMA) {
+        let right = parse_assign_expr(p)
+        left = make_binary(",", left, right, left.line)
+    }
+    return left
+}
+
+fn parse_assign_expr(p: CParser) -> CExpr {
+    let left = parse_conditional(p)
+    let tok = parser_cur(p)
+
+    let assign_ops = {
+        "=": true, "+=": true, "-=": true, "*=": true,
+        "/=": true, "%=": true, "&=": true, "|=": true,
+        "^=": true, "<<=": true, ">>=": true,
+    }
+    let assign_kinds = [
+        CTokenKind.TK_ASSIGN, CTokenKind.TK_PLUS_EQ, CTokenKind.TK_MINUS_EQ,
+        CTokenKind.TK_STAR_EQ, CTokenKind.TK_SLASH_EQ, CTokenKind.TK_PERCENT_EQ,
+        CTokenKind.TK_AMP_EQ, CTokenKind.TK_PIPE_EQ, CTokenKind.TK_CARET_EQ,
+        CTokenKind.TK_LSHIFT_EQ, CTokenKind.TK_RSHIFT_EQ,
+    ]
+
+    let found = false
+    for kind in assign_kinds {
+        if tok.kind == kind {
+            found = true
+            break
+        }
+    }
+
+    if found {
+        let op = tok.text
+        parser_advance(p)
+        let right = parse_assign_expr(p)
+        return make_assign(op, left, right, left.line)
+    }
+
+    return left
+}
+
+fn parse_conditional(p: CParser) -> CExpr {
+    let cond = parse_logical_or(p)
+    if parser_match(p, CTokenKind.TK_QUESTION) {
+        let then_e = parse_expr(p)
+        parser_expect(p, CTokenKind.TK_COLON)
+        let else_e = parse_conditional(p)
+        return make_ternary(cond, then_e, else_e, cond.line)
+    }
+    return cond
+}
+
+fn parse_logical_or(p: CParser) -> CExpr {
+    let left = parse_logical_and(p)
+    while parser_match(p, CTokenKind.TK_OR) {
+        let right = parse_logical_and(p)
+        left = make_binary("||", left, right, left.line)
+    }
+    return left
+}
+
+fn parse_logical_and(p: CParser) -> CExpr {
+    let left = parse_bitor(p)
+    while parser_match(p, CTokenKind.TK_AND) {
+        let right = parse_bitor(p)
+        left = make_binary("&&", left, right, left.line)
+    }
+    return left
+}
+
+fn parse_bitor(p: CParser) -> CExpr {
+    let left = parse_bitxor(p)
+    while parser_match(p, CTokenKind.TK_PIPE) {
+        let right = parse_bitxor(p)
+        left = make_binary("|", left, right, left.line)
+    }
+    return left
+}
+
+fn parse_bitxor(p: CParser) -> CExpr {
+    let left = parse_bitand(p)
+    while parser_match(p, CTokenKind.TK_CARET) {
+        let right = parse_bitand(p)
+        left = make_binary("^", left, right, left.line)
+    }
+    return left
+}
+
+fn parse_bitand(p: CParser) -> CExpr {
+    let left = parse_equality(p)
+    while parser_match(p, CTokenKind.TK_AMP) {
+        let right = parse_equality(p)
+        left = make_binary("&", left, right, left.line)
+    }
+    return left
+}
+
+fn parse_equality(p: CParser) -> CExpr {
+    let left = parse_relational(p)
+    while true {
+        if parser_match(p, CTokenKind.TK_EQ) {
+            left = make_binary("==", left, parse_relational(p), left.line)
+        } elif parser_match(p, CTokenKind.TK_NEQ) {
+            left = make_binary("!=", left, parse_relational(p), left.line)
+        } else {
+            break
+        }
+    }
+    return left
+}
+
+fn parse_relational(p: CParser) -> CExpr {
+    let left = parse_shift(p)
+    while true {
+        if parser_match(p, CTokenKind.TK_LT) {
+            left = make_binary("<", left, parse_shift(p), left.line)
+        } elif parser_match(p, CTokenKind.TK_GT) {
+            left = make_binary(">", left, parse_shift(p), left.line)
+        } elif parser_match(p, CTokenKind.TK_LE) {
+            left = make_binary("<=", left, parse_shift(p), left.line)
+        } elif parser_match(p, CTokenKind.TK_GE) {
+            left = make_binary(">=", left, parse_shift(p), left.line)
+        } else {
+            break
+        }
+    }
+    return left
+}
+
+fn parse_shift(p: CParser) -> CExpr {
+    let left = parse_additive(p)
+    while true {
+        if parser_match(p, CTokenKind.TK_LSHIFT) {
+            left = make_binary("<<", left, parse_additive(p), left.line)
+        } elif parser_match(p, CTokenKind.TK_RSHIFT) {
+            left = make_binary(">>", left, parse_additive(p), left.line)
+        } else {
+            break
+        }
+    }
+    return left
+}
+
+fn parse_additive(p: CParser) -> CExpr {
+    let left = parse_multiplicative(p)
+    while true {
+        if parser_match(p, CTokenKind.TK_PLUS) {
+            left = make_binary("+", left, parse_multiplicative(p), left.line)
+        } elif parser_match(p, CTokenKind.TK_MINUS) {
+            left = make_binary("-", left, parse_multiplicative(p), left.line)
+        } else {
+            break
+        }
+    }
+    return left
+}
+
+fn parse_multiplicative(p: CParser) -> CExpr {
+    let left = parse_cast(p)
+    while true {
+        if parser_match(p, CTokenKind.TK_STAR) {
+            left = make_binary("*", left, parse_cast(p), left.line)
+        } elif parser_match(p, CTokenKind.TK_SLASH) {
+            left = make_binary("/", left, parse_cast(p), left.line)
+        } elif parser_match(p, CTokenKind.TK_PERCENT) {
+            left = make_binary("%", left, parse_cast(p), left.line)
+        } else {
+            break
+        }
+    }
+    return left
+}
+
+fn parse_cast(p: CParser) -> CExpr {
+    // Try to parse (type) cast
+    if parser_check(p, CTokenKind.TK_LPAREN) {
+        // Look ahead to see if it's a type cast
+        let saved = p.pos
+        parser_advance(p)  // consume '('
+        if is_type_start(p) {
+            let ty = parse_declspec(p)
+            let decl = parse_declarator(p, ty)
+            if parser_check(p, CTokenKind.TK_RPAREN) {
+                parser_advance(p)
+                let expr = parse_cast(p)
+                return make_cast(decl.get("type"), expr, expr.line)
+            }
+        }
+        p.pos = saved
+    }
+    return parse_unary(p)
+}
+
+fn parse_unary(p: CParser) -> CExpr {
+    let tok = parser_cur(p)
+    let line = tok.line
+
+    if parser_match(p, CTokenKind.TK_AMP) {
+        let operand = parse_cast(p)
+        return make_unary("&", operand, line)
+    }
+    if parser_match(p, CTokenKind.TK_STAR) {
+        let operand = parse_cast(p)
+        return make_unary("*", operand, line)
+    }
+    if parser_match(p, CTokenKind.TK_BANG) {
+        let operand = parse_cast(p)
+        return make_unary("!", operand, line)
+    }
+    if parser_match(p, CTokenKind.TK_TILDE) {
+        let operand = parse_cast(p)
+        return make_unary("~", operand, line)
+    }
+    if parser_match(p, CTokenKind.TK_MINUS) {
+        let operand = parse_cast(p)
+        return make_unary("-", operand, line)
+    }
+    if parser_match(p, CTokenKind.TK_PLUS) {
+        return parse_cast(p)
+    }
+    if parser_match(p, CTokenKind.TK_INC) {
+        let operand = parse_unary(p)
+        return make_unary("++", operand, line)
+    }
+    if parser_match(p, CTokenKind.TK_DEC) {
+        let operand = parse_unary(p)
+        return make_unary("--", operand, line)
+    }
+    if tok.kind == CTokenKind.TK_SIZEOF {
+        parser_advance(p)
+        if parser_check(p, CTokenKind.TK_LPAREN) && is_type_start_after_lparen(p) {
+            parser_expect(p, CTokenKind.TK_LPAREN)
+            let base = parse_declspec(p)
+            let decl = parse_declarator(p, base)
+            parser_expect(p, CTokenKind.TK_RPAREN)
+            let soe = make_int_lit(decl.get("type").size, line)
+            return soe
+        } else {
+            let operand = parse_unary(p)
+            // Return 4 as a simplification; real code uses type info
+            return make_int_lit(4, line)
+        }
+    }
+
+    return parse_postfix(p)
+}
+
+fn is_type_start_after_lparen(p: CParser) -> bool {
+    // peek past the '(' to see if a type starts
+    let saved = p.pos
+    parser_advance(p)
+    let result = is_type_start(p)
+    p.pos = saved
+    return result
+}
+
+fn parse_postfix(p: CParser) -> CExpr {
+    let node = parse_primary(p)
+    while true {
+        let tok = parser_cur(p)
+        if parser_match(p, CTokenKind.TK_LBRACKET) {
+            let index = parse_expr(p)
+            parser_expect(p, CTokenKind.TK_RBRACKET)
+            node = make_index(node, index, node.line)
+        } elif parser_match(p, CTokenKind.TK_LPAREN) {
+            let args = []
+            if !parser_check(p, CTokenKind.TK_RPAREN) {
+                args.push(parse_assign_expr(p))
+                while parser_match(p, CTokenKind.TK_COMMA) {
+                    args.push(parse_assign_expr(p))
+                }
+            }
+            parser_expect(p, CTokenKind.TK_RPAREN)
+            node = make_call(node, args, node.line)
+        } elif parser_match(p, CTokenKind.TK_DOT) {
+            let field = parser_expect(p, CTokenKind.TK_IDENT).text
+            node = make_member(node, field, false, node.line)
+        } elif parser_match(p, CTokenKind.TK_ARROW) {
+            let field = parser_expect(p, CTokenKind.TK_IDENT).text
+            node = make_member(node, field, true, node.line)
+        } elif parser_match(p, CTokenKind.TK_INC) {
+            node = CExpr {
+                kind: CExprKind.EXPR_POST_INC, ty: null, line: node.line,
+                int_val: 0, float_val: 0.0, char_val: 0, str_val: "",
+                name: "", op: "++", left: node, right: null,
+                cond: null, then_e: null, else_e: null,
+                callee: null, args: [], cast_ty: null, member: "",
+                is_lvalue: false,
+            }
+        } elif parser_match(p, CTokenKind.TK_DEC) {
+            node = CExpr {
+                kind: CExprKind.EXPR_POST_DEC, ty: null, line: node.line,
+                int_val: 0, float_val: 0.0, char_val: 0, str_val: "",
+                name: "", op: "--", left: node, right: null,
+                cond: null, then_e: null, else_e: null,
+                callee: null, args: [], cast_ty: null, member: "",
+                is_lvalue: false,
+            }
+        } else {
+            break
+        }
+    }
+    return node
+}
+
+fn parse_primary(p: CParser) -> CExpr {
+    let tok = parser_cur(p)
+    let line = tok.line
+
+    if tok.kind == CTokenKind.TK_INT_LIT {
+        parser_advance(p)
+        let e = make_int_lit(tok.int_val, line)
+        return e
+    }
+
+    if tok.kind == CTokenKind.TK_FLOAT_LIT {
+        parser_advance(p)
+        return make_float_lit(tok.float_val, line)
+    }
+
+    if tok.kind == CTokenKind.TK_CHAR_LIT {
+        parser_advance(p)
+        let e = CExpr {
+            kind: CExprKind.EXPR_CHAR_LIT, ty: null, line: line,
+            int_val: tok.int_val, float_val: 0.0, char_val: tok.int_val, str_val: "",
+            name: "", op: "", left: null, right: null,
+            cond: null, then_e: null, else_e: null,
+            callee: null, args: [], cast_ty: null, member: "",
+            is_lvalue: false,
+        }
+        return e
+    }
+
+    if tok.kind == CTokenKind.TK_STRING_LIT {
+        parser_advance(p)
+        // Concatenate adjacent string literals
+        let s = tok.text
+        while parser_cur(p).kind == CTokenKind.TK_STRING_LIT {
+            s = s + parser_cur(p).text
+            parser_advance(p)
+        }
+        return make_string_lit(s, line)
+    }
+
+    if tok.kind == CTokenKind.TK_IDENT {
+        parser_advance(p)
+        return make_ident_expr(tok.text, line)
+    }
+
+    if tok.kind == CTokenKind.TK_LPAREN {
+        parser_advance(p)
+        let expr = parse_expr(p)
+        parser_expect(p, CTokenKind.TK_RPAREN)
+        return expr
+    }
+
+    parser_error(p, "unexpected token in expression: '" + tok.text + "'")
+    return make_int_lit(0, line)
+}
+
+// ─── Top-level declaration parsing ───────────────────────────────────────────
+
+fn parse_top_decl(p: CParser) -> [CTopDecl] {
+    let decls = []
+    let line = parser_cur(p).line
+
+    // Storage class specifiers
+    let is_static = false
+    let is_extern = false
+    let is_typedef = false
+
+    while true {
+        if parser_match(p, CTokenKind.TK_STATIC) {
+            is_static = true
+        } elif parser_match(p, CTokenKind.TK_EXTERN) {
+            is_extern = true
+        } elif parser_match(p, CTokenKind.TK_TYPEDEF) {
+            is_typedef = true
+        } else {
+            break
+        }
+    }
+
+    let base = parse_declspec(p)
+
+    // Handle struct/enum with only a semicolon
+    if parser_check(p, CTokenKind.TK_SEMICOLON) {
+        parser_advance(p)
+        return decls
+    }
+
+    // Parse first declarator
+    let first = parse_declarator(p, base)
+    let name = first.get("name")
+    let ty = first.get("type")
+    let named_params = first.get("named_params")
+
+    // Function definition or declaration
+    if ty.kind == CTypeKind.TY_FUNC {
+        if parser_check(p, CTokenKind.TK_LBRACE) {
+            // Function definition - use named_params which carry parameter names
+            let params = []
+            if named_params != null && named_params.len() > 0 {
+                params = named_params
+            } else {
+                for param_ty in ty.params {
+                    params.push(CParam { name: "", ty: param_ty, line: line })
+                }
+            }
+            let body = parse_compound_stmt(p)
+            let fd = CFuncDecl {
+                name: name, ret_type: ty.ret_type, params: params,
+                is_variadic: ty.is_variadic, body: body,
+                is_static: is_static, is_extern: is_extern,
+                line: line,
+            }
+            decls.push(make_func_topdecl(fd))
+        } else {
+            // Forward declaration
+            parser_expect(p, CTokenKind.TK_SEMICOLON)
+            let fwd_params = []
+            if named_params != null {
+                fwd_params = named_params
+            }
+            let fd = CFuncDecl {
+                name: name, ret_type: ty.ret_type, params: fwd_params,
+                is_variadic: ty.is_variadic, body: null,
+                is_static: is_static, is_extern: is_extern,
+                line: line,
+            }
+            decls.push(make_func_topdecl(fd))
+        }
+        return decls
+    }
+
+    // Variable declaration(s)
+    let init = null
+    if parser_match(p, CTokenKind.TK_ASSIGN) {
+        init = parse_assign_expr(p)
+    }
+
+    if is_typedef {
+        register_typedef(p, name)
+        // Skip typedef for now
+    } else {
+        let vd = make_var_decl(name, ty, init, line)
+        vd.is_static = is_static
+        vd.is_extern = is_extern
+        decls.push(make_gvar_topdecl(vd))
+    }
+
+    while parser_match(p, CTokenKind.TK_COMMA) {
+        let next = parse_declarator(p, base)
+        let nname = next.get("name")
+        let nty = next.get("type")
+        let ninit = null
+        if parser_match(p, CTokenKind.TK_ASSIGN) {
+            ninit = parse_assign_expr(p)
+        }
+        if !is_typedef {
+            let vd = make_var_decl(nname, nty, ninit, line)
+            vd.is_static = is_static
+            vd.is_extern = is_extern
+            decls.push(make_gvar_topdecl(vd))
+        }
+    }
+
+    parser_expect(p, CTokenKind.TK_SEMICOLON)
+    return decls
+}
+
+fn parse_function_params_with_names(p: CParser) -> [CParam] {
+    let params = []
+    parser_expect(p, CTokenKind.TK_LPAREN)
+    if parser_check(p, CTokenKind.TK_VOID) && parser_peek(p, 1).kind == CTokenKind.TK_RPAREN {
+        parser_advance(p)
+    } elif !parser_check(p, CTokenKind.TK_RPAREN) {
+        while !parser_match(p, CTokenKind.TK_ELLIPSIS) {
+            let pline = parser_cur(p).line
+            let pbase = parse_declspec(p)
+            let pdecl = parse_declarator(p, pbase)
+            params.push(CParam {
+                name: pdecl.get("name"),
+                ty: pdecl.get("type"),
+                line: pline,
+            })
+            if !parser_match(p, CTokenKind.TK_COMMA) { break }
+        }
+    }
+    parser_expect(p, CTokenKind.TK_RPAREN)
+    return params
+}
+
+// ─── Program parsing ──────────────────────────────────────────────────────────
+
+fn parse_program(tokens: [CToken], filename: str) -> CProgram {
+    let p = parser_new(tokens, filename)
+    let decls = []
+
+    while !parser_check(p, CTokenKind.TK_EOF) {
+        let top = parse_top_decl(p)
+        for d in top {
+            decls.push(d)
+        }
+    }
+
+    return CProgram { decls: decls, source_file: filename }
+}

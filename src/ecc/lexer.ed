@@ -1,0 +1,459 @@
+// ecc/lexer.ed - C Language Lexer
+// Part of the Eidos C Compiler (ecc)
+//
+// Tokenizes C source files into a stream of CToken values.
+
+import std/string;
+import std/io;
+import ecc/ast *
+
+// ─── C keyword table ──────────────────────────────────────────────────────────
+
+fn get_keyword_kind(word: str) -> CTokenKind {
+    match word {
+        "auto"     => return CTokenKind.TK_AUTO
+        "break"    => return CTokenKind.TK_BREAK
+        "case"     => return CTokenKind.TK_CASE
+        "char"     => return CTokenKind.TK_CHAR
+        "const"    => return CTokenKind.TK_CONST
+        "continue" => return CTokenKind.TK_CONTINUE
+        "default"  => return CTokenKind.TK_DEFAULT
+        "do"       => return CTokenKind.TK_DO
+        "double"   => return CTokenKind.TK_DOUBLE
+        "else"     => return CTokenKind.TK_ELSE
+        "enum"     => return CTokenKind.TK_ENUM
+        "extern"   => return CTokenKind.TK_EXTERN
+        "float"    => return CTokenKind.TK_FLOAT
+        "for"      => return CTokenKind.TK_FOR
+        "goto"     => return CTokenKind.TK_GOTO
+        "if"       => return CTokenKind.TK_IF
+        "int"      => return CTokenKind.TK_INT
+        "long"     => return CTokenKind.TK_LONG
+        "register" => return CTokenKind.TK_REGISTER
+        "return"   => return CTokenKind.TK_RETURN
+        "short"    => return CTokenKind.TK_SHORT
+        "signed"   => return CTokenKind.TK_SIGNED
+        "sizeof"   => return CTokenKind.TK_SIZEOF
+        "static"   => return CTokenKind.TK_STATIC
+        "struct"   => return CTokenKind.TK_STRUCT
+        "switch"   => return CTokenKind.TK_SWITCH
+        "typedef"  => return CTokenKind.TK_TYPEDEF
+        "union"    => return CTokenKind.TK_UNION
+        "unsigned" => return CTokenKind.TK_UNSIGNED
+        "void"     => return CTokenKind.TK_VOID
+        "volatile" => return CTokenKind.TK_VOLATILE
+        "while"    => return CTokenKind.TK_WHILE
+        _          => return CTokenKind.TK_IDENT
+    }
+}
+
+// ─── Lexer state ─────────────────────────────────────────────────────────────
+
+struct CLexer {
+    source: str,
+    pos: i32,
+    line: i32,
+    col: i32,
+    filename: str,
+}
+
+fn lexer_new(source: str, filename: str) -> CLexer {
+    return CLexer {
+        source: source,
+        pos: 0,
+        line: 1,
+        col: 1,
+        filename: filename,
+    }
+}
+
+fn lexer_peek(lex: CLexer, offset: i32) -> str {
+    let idx = lex.pos + offset
+    if idx >= string.len(lex.source) {
+        return "\0"
+    }
+    return string.substr(lex.source, idx, idx + 1)
+}
+
+fn lexer_cur(lex: CLexer) -> str {
+    return lexer_peek(lex, 0)
+}
+
+fn lexer_advance(lex: CLexer) -> str {
+    let ch = lexer_cur(lex)
+    lex.pos += 1
+    if ch == "\n" {
+        lex.line += 1
+        lex.col = 1
+    } else {
+        lex.col += 1
+    }
+    return ch
+}
+
+fn lexer_error(lex: CLexer, msg: str) {
+    io.eprintln("Lex error at " + lex.filename + ":" + str(lex.line) + ":" + str(lex.col) + ": " + msg)
+    panic("lex error")
+}
+
+fn is_digit(ch: str) -> bool {
+    return string.is_digit(ch)
+}
+
+fn is_hex_digit(ch: str) -> bool {
+    if is_digit(ch) { return true }
+    let c = ch
+    return c == "a" || c == "b" || c == "c" || c == "d" || c == "e" || c == "f" ||
+           c == "A" || c == "B" || c == "C" || c == "D" || c == "E" || c == "F"
+}
+
+fn is_alpha(ch: str) -> bool {
+    return string.is_alpha(ch) || ch == "_"
+}
+
+fn is_alnum(ch: str) -> bool {
+    return string.is_alnum(ch) || ch == "_"
+}
+
+// ─── Skip whitespace and preprocessor directives ─────────────────────────────
+
+fn skip_whitespace(lex: CLexer) {
+    while true {
+        let ch = lexer_cur(lex)
+        if ch == " " || ch == "\t" || ch == "\r" || ch == "\n" {
+            lexer_advance(lex)
+        } elif ch == "/" && lexer_peek(lex, 1) == "/" {
+            // Line comment
+            while lexer_cur(lex) != "\n" && lexer_cur(lex) != "\0" {
+                lexer_advance(lex)
+            }
+        } elif ch == "/" && lexer_peek(lex, 1) == "*" {
+            // Block comment
+            lexer_advance(lex)
+            lexer_advance(lex)
+            while true {
+                if lexer_cur(lex) == "\0" {
+                    lexer_error(lex, "unterminated block comment")
+                }
+                if lexer_cur(lex) == "*" && lexer_peek(lex, 1) == "/" {
+                    lexer_advance(lex)
+                    lexer_advance(lex)
+                    break
+                }
+                lexer_advance(lex)
+            }
+        } elif ch == "#" {
+            // Preprocessor directive - skip the line
+            while lexer_cur(lex) != "\n" && lexer_cur(lex) != "\0" {
+                lexer_advance(lex)
+            }
+        } else {
+            break
+        }
+    }
+}
+
+// ─── Read string/char literal ────────────────────────────────────────────────
+
+fn read_escape(lex: CLexer) -> str {
+    let ch = lexer_advance(lex)
+    match ch {
+        "n"  => return "\n"
+        "t"  => return "\t"
+        "r"  => return "\r"
+        "\\" => return "\\"
+        "'"  => return "'"
+        "\"" => return "\""
+        "0"  => return "\0"
+        "a"  => return "\x07"
+        "b"  => return "\x08"
+        "f"  => return "\x0c"
+        "v"  => return "\x0b"
+        _    => return ch
+    }
+}
+
+fn read_string_literal(lex: CLexer) -> CToken {
+    let line = lex.line
+    let col = lex.col
+    lexer_advance(lex)  // consume opening "
+    let buf = ""
+    while true {
+        let ch = lexer_cur(lex)
+        if ch == "\"" {
+            lexer_advance(lex)
+            break
+        }
+        if ch == "\0" || ch == "\n" {
+            lexer_error(lex, "unterminated string literal")
+        }
+        if ch == "\\" {
+            lexer_advance(lex)
+            buf = buf + read_escape(lex)
+        } else {
+            buf = buf + ch
+            lexer_advance(lex)
+        }
+    }
+    let tok = make_token(CTokenKind.TK_STRING_LIT, buf, line, col)
+    return tok
+}
+
+fn read_char_literal(lex: CLexer) -> CToken {
+    let line = lex.line
+    let col = lex.col
+    lexer_advance(lex)  // consume opening '
+    let ch = lexer_cur(lex)
+    let val = 0
+    if ch == "\\" {
+        lexer_advance(lex)
+        let esc = read_escape(lex)
+        val = ord(esc)
+    } else {
+        val = ord(ch)
+        lexer_advance(lex)
+    }
+    if lexer_cur(lex) != "'" {
+        lexer_error(lex, "unterminated char literal")
+    }
+    lexer_advance(lex)
+    let tok = make_token(CTokenKind.TK_CHAR_LIT, str(val), line, col)
+    tok.int_val = val
+    return tok
+}
+
+// ─── Read numeric literal ────────────────────────────────────────────────────
+
+fn read_number(lex: CLexer) -> CToken {
+    let line = lex.line
+    let col = lex.col
+    let buf = ""
+    let is_float = false
+    let base = 10
+
+    if lexer_cur(lex) == "0" && (lexer_peek(lex, 1) == "x" || lexer_peek(lex, 1) == "X") {
+        buf = buf + lexer_advance(lex)   // 0
+        buf = buf + lexer_advance(lex)   // x
+        base = 16
+        while is_hex_digit(lexer_cur(lex)) || lexer_cur(lex) == "_" {
+            let c = lexer_advance(lex)
+            if c != "_" { buf = buf + c }
+        }
+    } elif lexer_cur(lex) == "0" && (lexer_peek(lex, 1) == "b" || lexer_peek(lex, 1) == "B") {
+        buf = buf + lexer_advance(lex)   // 0
+        buf = buf + lexer_advance(lex)   // b
+        base = 2
+        while lexer_cur(lex) == "0" || lexer_cur(lex) == "1" || lexer_cur(lex) == "_" {
+            let c = lexer_advance(lex)
+            if c != "_" { buf = buf + c }
+        }
+    } else {
+        while is_digit(lexer_cur(lex)) || lexer_cur(lex) == "_" {
+            let c = lexer_advance(lex)
+            if c != "_" { buf = buf + c }
+        }
+        if lexer_cur(lex) == "." && is_digit(lexer_peek(lex, 1)) {
+            is_float = true
+            buf = buf + lexer_advance(lex)
+            while is_digit(lexer_cur(lex)) {
+                buf = buf + lexer_advance(lex)
+            }
+        }
+        if lexer_cur(lex) == "e" || lexer_cur(lex) == "E" {
+            is_float = true
+            buf = buf + lexer_advance(lex)
+            if lexer_cur(lex) == "+" || lexer_cur(lex) == "-" {
+                buf = buf + lexer_advance(lex)
+            }
+            while is_digit(lexer_cur(lex)) {
+                buf = buf + lexer_advance(lex)
+            }
+        }
+    }
+
+    // Consume type suffixes (l, L, u, U, f, F)
+    while true {
+        let c = lexer_cur(lex)
+        if c == "l" || c == "L" || c == "u" || c == "U" || c == "f" || c == "F" {
+            lexer_advance(lex)
+        } else {
+            break
+        }
+    }
+
+    if is_float {
+        let tok = make_token(CTokenKind.TK_FLOAT_LIT, buf, line, col)
+        tok.float_val = float(buf)
+        return tok
+    } else {
+        let tok = make_token(CTokenKind.TK_INT_LIT, buf, line, col)
+        if base == 16 {
+            // Parse hex: strip "0x" prefix
+            tok.int_val = int("0x" + string.substr(buf, 2, string.len(buf)))
+        } elif base == 2 {
+            tok.int_val = int("0b" + string.substr(buf, 2, string.len(buf)))
+        } else {
+            tok.int_val = int(buf)
+        }
+        return tok
+    }
+}
+
+// ─── Main tokenize function ───────────────────────────────────────────────────
+
+fn tokenize(source: str, filename: str) -> [CToken] {
+    let lex = lexer_new(source, filename)
+    let tokens = []
+
+    while true {
+        skip_whitespace(lex)
+        let line = lex.line
+        let col = lex.col
+        let ch = lexer_cur(lex)
+
+        if ch == "\0" {
+            tokens.push(make_token(CTokenKind.TK_EOF, "", line, col))
+            break
+        }
+
+        // String literal
+        if ch == "\"" {
+            tokens.push(read_string_literal(lex))
+            continue
+        }
+
+        // Char literal
+        if ch == "'" {
+            tokens.push(read_char_literal(lex))
+            continue
+        }
+
+        // Number
+        if is_digit(ch) {
+            tokens.push(read_number(lex))
+            continue
+        }
+
+        // Identifier / keyword
+        if is_alpha(ch) {
+            let buf = ""
+            while is_alnum(lexer_cur(lex)) {
+                buf = buf + lexer_advance(lex)
+            }
+            let kind = get_keyword_kind(buf)
+            tokens.push(make_token(kind, buf, line, col))
+            continue
+        }
+
+        // Operators and punctuation
+        lexer_advance(lex)
+        let ch2 = lexer_cur(lex)
+
+        if ch == "." && ch2 == "." && lexer_peek(lex, 1) == "." {
+            lexer_advance(lex)
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_ELLIPSIS, "...", line, col))
+        } elif ch == "<" && ch2 == "<" && lexer_peek(lex, 1) == "=" {
+            lexer_advance(lex)
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_LSHIFT_EQ, "<<=", line, col))
+        } elif ch == ">" && ch2 == ">" && lexer_peek(lex, 1) == "=" {
+            lexer_advance(lex)
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_RSHIFT_EQ, ">>=", line, col))
+        } elif ch == "<" && ch2 == "<" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_LSHIFT, "<<", line, col))
+        } elif ch == ">" && ch2 == ">" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_RSHIFT, ">>", line, col))
+        } elif ch == "=" && ch2 == "=" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_EQ, "==", line, col))
+        } elif ch == "!" && ch2 == "=" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_NEQ, "!=", line, col))
+        } elif ch == "<" && ch2 == "=" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_LE, "<=", line, col))
+        } elif ch == ">" && ch2 == "=" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_GE, ">=", line, col))
+        } elif ch == "&" && ch2 == "&" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_AND, "&&", line, col))
+        } elif ch == "|" && ch2 == "|" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_OR, "||", line, col))
+        } elif ch == "+" && ch2 == "+" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_INC, "++", line, col))
+        } elif ch == "-" && ch2 == "-" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_DEC, "--", line, col))
+        } elif ch == "-" && ch2 == ">" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_ARROW, "->", line, col))
+        } elif ch == "+" && ch2 == "=" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_PLUS_EQ, "+=", line, col))
+        } elif ch == "-" && ch2 == "=" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_MINUS_EQ, "-=", line, col))
+        } elif ch == "*" && ch2 == "=" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_STAR_EQ, "*=", line, col))
+        } elif ch == "/" && ch2 == "=" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_SLASH_EQ, "/=", line, col))
+        } elif ch == "%" && ch2 == "=" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_PERCENT_EQ, "%=", line, col))
+        } elif ch == "&" && ch2 == "=" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_AMP_EQ, "&=", line, col))
+        } elif ch == "|" && ch2 == "=" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_PIPE_EQ, "|=", line, col))
+        } elif ch == "^" && ch2 == "=" {
+            lexer_advance(lex)
+            tokens.push(make_token(CTokenKind.TK_CARET_EQ, "^=", line, col))
+        } else {
+            // Single char
+            let kind_map = {
+                "+": CTokenKind.TK_PLUS,
+                "-": CTokenKind.TK_MINUS,
+                "*": CTokenKind.TK_STAR,
+                "/": CTokenKind.TK_SLASH,
+                "%": CTokenKind.TK_PERCENT,
+                "&": CTokenKind.TK_AMP,
+                "|": CTokenKind.TK_PIPE,
+                "^": CTokenKind.TK_CARET,
+                "~": CTokenKind.TK_TILDE,
+                "!": CTokenKind.TK_BANG,
+                "<": CTokenKind.TK_LT,
+                ">": CTokenKind.TK_GT,
+                "=": CTokenKind.TK_ASSIGN,
+                "(": CTokenKind.TK_LPAREN,
+                ")": CTokenKind.TK_RPAREN,
+                "{": CTokenKind.TK_LBRACE,
+                "}": CTokenKind.TK_RBRACE,
+                "[": CTokenKind.TK_LBRACKET,
+                "]": CTokenKind.TK_RBRACKET,
+                ";": CTokenKind.TK_SEMICOLON,
+                ",": CTokenKind.TK_COMMA,
+                ".": CTokenKind.TK_DOT,
+                ":": CTokenKind.TK_COLON,
+                "?": CTokenKind.TK_QUESTION,
+                "#": CTokenKind.TK_HASH,
+            }
+            if kind_map.has(ch) {
+                tokens.push(make_token(kind_map.get(ch), ch, line, col))
+            } else {
+                lexer_error(lex, "unexpected character: " + ch)
+            }
+        }
+    }
+
+    return tokens
+}

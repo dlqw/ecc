@@ -1,0 +1,135 @@
+// ecc/main.ed - Eidos C Compiler Driver
+// Part of the Eidos C Compiler (ecc)
+//
+// Usage: eidos ecc/main.ed [options] <source.c> -o <output.s>
+//
+// Compiles a C source file to x86-64 assembly (AT&T syntax).
+
+import std/io;
+import std/string;
+import std/sys;
+import ecc/ast *
+import ecc/lexer;
+import ecc/parser;
+import ecc/semantic;
+import ecc/codegen;
+
+fn usage() {
+    io.eprintln("Usage: ecc [options] <source.c> -o <output.s>")
+    io.eprintln("")
+    io.eprintln("Options:")
+    io.eprintln("  -o <file>    Write assembly to <file>")
+    io.eprintln("  --dump-tokens  Print token stream to stderr")
+    io.eprintln("  --dump-ast     Print AST summary to stderr")
+    io.eprintln("  --help         Show this help")
+    io.eprintln("")
+    io.eprintln("The Eidos C Compiler (ecc) compiles a subset of C99 to")
+    io.eprintln("x86-64 AT&T-syntax assembly, ready for GNU as.")
+    sys.exit(1)
+}
+
+fn dump_tokens(tokens: [CToken]) {
+    io.eprintln("--- Token stream ---")
+    for tok in tokens {
+        io.eprintln("  " + str(tok.kind) + "  " + tok.text + "  (line " + str(tok.line) + ")")
+    }
+    io.eprintln("---")
+}
+
+fn dump_program(prog: CProgram) {
+    io.eprintln("--- AST summary ---")
+    io.eprintln("  Source: " + prog.source_file)
+    io.eprintln("  Top-level declarations: " + str(prog.decls.len()))
+    for decl in prog.decls {
+        match decl.kind {
+            CTopDeclKind.TOPDECL_FUNC => {
+                let fd = decl.func
+                let body_note = if fd.body != null { " {defined}" } else { " (extern)" }
+                io.eprintln("  fn " + fd.name + "()" + body_note)
+            }
+            CTopDeclKind.TOPDECL_GVAR => {
+                io.eprintln("  var " + decl.gvar.name)
+            }
+            _ => {}
+        }
+    }
+    io.eprintln("---")
+}
+
+fn main() {
+    let args = sys.args()
+
+    let input_file = ""
+    let output_file = ""
+    let do_dump_tokens = false
+    let do_dump_ast = false
+
+    let i = 0
+    while i < args.len() {
+        let arg = args.get(i)
+        if arg == "--help" || arg == "-h" {
+            usage()
+        } elif arg == "-o" {
+            i += 1
+            if i >= args.len() {
+                io.eprintln("ecc: -o requires a filename")
+                sys.exit(1)
+            }
+            output_file = args.get(i)
+        } elif arg == "--dump-tokens" {
+            do_dump_tokens = true
+        } elif arg == "--dump-ast" {
+            do_dump_ast = true
+        } elif string.starts_with(arg, "-") {
+            io.eprintln("ecc: unknown option: " + arg)
+            sys.exit(1)
+        } else {
+            if input_file != "" {
+                io.eprintln("ecc: multiple input files not supported")
+                sys.exit(1)
+            }
+            input_file = arg
+        }
+        i += 1
+    }
+
+    if input_file == "" {
+        io.eprintln("ecc: no input file")
+        usage()
+    }
+
+    // Read input file
+    if !io.file_exists(input_file) {
+        io.eprintln("ecc: cannot open " + input_file + ": no such file")
+        sys.exit(1)
+    }
+    let source = io.read_file(input_file)
+
+    // Lex
+    let tokens = lexer.tokenize(source, input_file)
+
+    if do_dump_tokens {
+        dump_tokens(tokens)
+    }
+
+    // Parse
+    let prog = parser.parse_program(tokens, input_file)
+
+    if do_dump_ast {
+        dump_program(prog)
+    }
+
+    // Semantic analysis
+    let sem_ctx = semantic.analyze_program(prog)
+
+    // Code generation
+    let asm_text = codegen.generate(prog, sem_ctx)
+
+    // Write output
+    if output_file != "" {
+        io.write_file(output_file, asm_text)
+        io.eprintln("ecc: wrote " + output_file)
+    } else {
+        io.print(asm_text)
+    }
+}
