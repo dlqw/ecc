@@ -233,6 +233,8 @@ fn resolve_expr_type(ctx: SemanticCtx, expr: CExpr) -> CType {
         CExprKind.EXPR_PRE_DEC  => { ty = resolve_expr_type(ctx, expr.left) }
         CExprKind.EXPR_ASSIGN   => {
             ty = resolve_expr_type(ctx, expr.left)
+            // Resolve RHS for side-effect: annotates every sub-expression with its
+            // type so the code generator can use correct load/store widths.
             resolve_expr_type(ctx, expr.right)
         }
         CExprKind.EXPR_TERNARY  => {

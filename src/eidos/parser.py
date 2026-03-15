@@ -470,7 +470,7 @@ class Parser:
         return self.parse_assign()
 
     def parse_assign(self):
-        left = self.parse_or()
+        left = self.parse_range()
         assign_ops = {
             TT.ASSIGN: "=", TT.PLUS_EQ: "+=", TT.MINUS_EQ: "-=",
             TT.STAR_EQ: "*=", TT.SLASH_EQ: "/=", TT.PERCENT_EQ: "%=",
@@ -481,6 +481,18 @@ class Parser:
                 right = self.parse_assign()
                 line = self.cur().line
                 return ast.AssignExpr(left, op, right, getattr(left, "line", 0))
+        return left
+
+    def parse_range(self):
+        left = self.parse_or()
+        if self.match(TT.DOTDOT):
+            line = getattr(left, "line", self.cur().line)
+            inclusive = False
+            if self.check(TT.ASSIGN):   # ..= for inclusive range
+                self.advance()
+                inclusive = True
+            right = self.parse_or()
+            return ast.RangeExpr(left, right, inclusive, line)
         return left
 
     def parse_or(self):

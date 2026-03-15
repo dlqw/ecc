@@ -1,0 +1,22 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Build outputs
+*.o
+*.s
+*.out
+a.out
+
+# Distribution / packaging
+dist/
+build/
+*.egg-info/
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

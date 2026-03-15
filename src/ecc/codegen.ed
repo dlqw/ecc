@@ -217,7 +217,20 @@ fn gen_addr(cg: CodeGen, expr: CExpr) {
             gen_addr(cg, expr.left)
             emit(cg, "  pushq %rax")
             gen_expr(cg, expr.right)
-            emit(cg, "  imulq $8, %rax")
+            // Scale by actual element size from the expression type
+            let elem_size = 8
+            if expr.ty != null {
+                elem_size = expr.ty.size
+            }
+            if elem_size == 1 {
+                // No scaling needed
+            } elif elem_size == 2 {
+                emit(cg, "  imulq $2, %rax")
+            } elif elem_size == 4 {
+                emit(cg, "  imulq $4, %rax")
+            } else {
+                emit(cg, "  imulq $8, %rax")
+            }
             emit(cg, "  popq %rcx")
             emit(cg, "  addq %rcx, %rax")
         }

@@ -1,18 +1,28 @@
-    .section .data
-.LC0:
-    .string "Hello, World!\n"
-    .section .text
-    .globl main
+  .file "tests/c_programs/hello.c"
+
+  .text
+  .globl main
+  .type main, @function
 main:
-    pushq %rbp
-    movq %rsp, %rbp
-    subq $0, %rsp
-    leaq .LC0(%rip), %rdi
-    xorb %al, %al
-    callq printf
-    movl $0, %eax
-    jmp .Lmain_ret
-.Lmain_ret:
-    movq %rbp, %rsp
-    popq %rbp
-    ret
+  pushq %rbp
+  movq %rsp, %rbp
+  subq $64, %rsp
+  leaq .LC0(%rip), %rax
+  pushq %rax
+  popq %rdi
+  xorl %eax, %eax
+  call printf
+  movq $0, %rax
+  jmp .L1
+.L1:
+  movq %rbp, %rsp
+  popq %rbp
+  ret
+  .size main, .-main
+
+  .section .rodata
+.LC0:
+  .string "Hello, World!\n"
+
+
+  .section .note.GNU-stack,"",@progbits
